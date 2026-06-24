@@ -71,6 +71,7 @@ def ingest(
     logger.info("[5/5] Building BM25 sparse index")
     bm25 = BM25Index()
     bm25.build(documents)
+    bm25.save(str(resolve_path("data/bm25_index.pkl")))
     logger.info("  → BM25 index ready with %d documents", len(documents))
 
     # ── Summary ──────────────────────────────────────

@@ -5,7 +5,18 @@
       "Bash(/d/anaconda/envs/py310env/python test_full_pipeline.py)",
       "Bash(rm test_full_pipeline.py)",
       "Bash(git reset *)",
-      "Bash(git commit -m 'fix\\(agent\\): fix LangGraph state merge and Chroma similarity search *)"
+      "Bash(git commit -m 'fix\\(agent\\): fix LangGraph state merge and Chroma similarity search *)",
+      "Bash(/d/anaconda/envs/py310env/python h:/law_agent/test_run.py)",
+      "Bash(/d/anaconda/envs/py310env/python -m pip install streamlit)",
+      "Bash(rm -f test_run.py test_full_pipeline.py)",
+      "Bash(git rm *)",
+      "Bash(git commit -m 'feat\\(ui\\): add Streamlit web UI and PowerShell launcher *)",
+      "Bash(/d/anaconda/envs/py310env/python -m streamlit run h:/law_agent/app.py --server.port 8501 --server.headless true)",
+      "Bash(curl -s http://localhost:8501/_stcore/health)",
+      "Bash(curl -s -o /dev/null -w \"%{http_code}\" http://localhost:8501)",
+      "Bash(D:/anaconda/envs/new01/python -m pip install streamlit)",
+      "Bash(D:/anaconda/envs/new01/python -m pip list)",
+      "Bash(D:/anaconda/envs/new01/python -m pip install chromadb langchain-deepseek sentence-transformers pdfminer.six jieba rank-bm25 python-dotenv)"
     ]
   }
 }
