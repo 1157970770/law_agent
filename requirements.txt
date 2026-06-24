@@ -29,5 +29,3 @@ python-dotenv>=1.0
 fastapi>=0.137
 uvicorn>=0.30
 
-# UI (optional)
-streamlit>=1.40

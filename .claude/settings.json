@@ -16,7 +16,8 @@
       "Bash(curl -s -o /dev/null -w \"%{http_code}\" http://localhost:8501)",
       "Bash(D:/anaconda/envs/new01/python -m pip install streamlit)",
       "Bash(D:/anaconda/envs/new01/python -m pip list)",
-      "Bash(D:/anaconda/envs/new01/python -m pip install chromadb langchain-deepseek sentence-transformers pdfminer.six jieba rank-bm25 python-dotenv)"
+      "Bash(D:/anaconda/envs/new01/python -m pip install chromadb langchain-deepseek sentence-transformers pdfminer.six jieba rank-bm25 python-dotenv)",
+      "Bash(D:/anaconda/envs/py310env/python.exe -c ' *)"
     ]
   }
 }

@@ -71,7 +71,7 @@ class HybridRetriever:
 
         logger.debug(
             "Hybrid retrieval: %d dense + %d sparse → %d fused → %d unique",
-            len(dense_results), len(sparse_results), len(fused), len(docs),
+            len(dense_docs), len(sparse_docs), len(fused), len(docs),
         )
         return docs
 

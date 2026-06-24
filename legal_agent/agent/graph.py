@@ -83,28 +83,10 @@ def build_agent_graph() -> StateGraph:
     workflow.set_entry_point("optimize_query")
     workflow.add_edge("optimize_query", "hybrid_retrieve")
     workflow.add_edge("hybrid_retrieve", "rerank")
-    workflow.add_edge("rerank", "assess_relevance")
-
-    # Conditional: assess → retry or generate
-    workflow.add_conditional_edges(
-        "assess_relevance",
-        _should_retry,
-        {
-            "optimize_query": "optimize_query",
-            "generate_answer": "generate_answer",
-        },
-    )
-
-    workflow.add_edge("generate_answer", "self_reflect")
-
-    # Conditional: reflect → finalize
-    workflow.add_conditional_edges(
-        "self_reflect",
-        _after_reflect,
-        {
-            "finalize": "finalize",
-        },
-    )
+    # Bypass assess → retry loop; rerank straight to generate
+    workflow.add_edge("rerank", "generate_answer")
+    # Skip self_reflect (never leads to re-generation, just burns LLM tokens)
+    workflow.add_edge("generate_answer", "finalize")
 
     workflow.add_edge("finalize", END)
 

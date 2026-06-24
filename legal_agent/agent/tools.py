@@ -8,6 +8,8 @@ Each node receives full state and returns full state (with new keys).
 
 import logging
 
+from legal_agent.config import settings
+
 logger = logging.getLogger(__name__)
 
 # Lazy-loaded singletons
@@ -52,7 +54,7 @@ def optimize_query(state: dict) -> dict:
 def hybrid_retrieve(state: dict) -> dict:
     """Multi-query hybrid retrieval (dense + sparse)."""
     queries = state.get("optimized_queries", [state["query"]])
-    docs = _hybrid_retriever.retrieve_multi_query(queries)
+    docs = _hybrid_retriever.retrieve_multi_query(queries, top_n=settings.hybrid_top_n)
     state["candidate_docs"] = docs
     return state
 
@@ -61,7 +63,7 @@ def rerank(state: dict) -> dict:
     """Cross-Encoder re-ranking."""
     query = state["query"]
     docs = state.get("candidate_docs", [])
-    reranked = _reranker.rerank(query, docs)
+    reranked = _reranker.rerank(query, docs, top_k=settings.reranker_top_k)
     state["reranked_docs"] = reranked
     return state
 

@@ -25,8 +25,8 @@ class Settings(BaseSettings):
     chunk_overlap: int = 64
 
     # ─── Retrieval ──────────────────────────────────────
-    retrieval_top_k: int = 4        # final documents returned to LLM
-    hybrid_top_n: int = 20          # candidates from hybrid retrieval before reranking
+    retrieval_top_k: int = 3        # final documents returned to LLM
+    hybrid_top_n: int = 15          # candidates from hybrid retrieval before reranking
 
     # ─── Re-ranker ──────────────────────────────────────
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
