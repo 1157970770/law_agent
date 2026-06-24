@@ -2,7 +2,13 @@
 # Usage: .\run.ps1
 
 $env:PYTHONUNBUFFERED = 1
-$python = "D:\anaconda\envs\py310env\python.exe"
+
+# 自动检测 Python 环境（优先使用当前激活的 conda env）
+$python = (Get-Command python -ErrorAction SilentlyContinue).Source
+if (-not $python) {
+    $python = "D:\anaconda\envs\new01\python.exe"
+}
+Write-Host "Python: $python" -ForegroundColor DarkGray
 
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  中国刑法 Agentic RAG 问答系统" -ForegroundColor Yellow
