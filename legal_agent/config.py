@@ -21,8 +21,8 @@ class Settings(BaseSettings):
     embedding_model_name: str = "shibing624/text2vec-base-chinese"
 
     # ─── Splitting ──────────────────────────────────────
-    chunk_size: int = 512
-    chunk_overlap: int = 64
+    chunk_size: int = 2048        # max chars per chunk (articles kept intact)
+    chunk_overlap: int = 128       # overlap for long articles that need splitting
 
     # ─── Retrieval ──────────────────────────────────────
     retrieval_top_k: int = 3        # final documents returned to LLM

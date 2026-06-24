@@ -44,9 +44,8 @@ def ingest(
     pages = load_pdf(src)
     logger.info("  → %d pages extracted", len(pages))
 
-    # ── Step 2: Split into chunks ────────────────────
-    logger.info("[2/5] Splitting into chunks (size=%d, overlap=%d)",
-                settings.chunk_size, settings.chunk_overlap)
+    # ── Step 2: Split by article boundaries ─────────────
+    logger.info("[2/5] Splitting by article (条) — keeping provisions intact")
     documents = split_documents(
         pages,
         chunk_size=settings.chunk_size,

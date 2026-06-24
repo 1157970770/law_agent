@@ -17,7 +17,7 @@ from langchain_deepseek import ChatDeepSeek
 from legal_agent.agent.tools import init_tools
 from legal_agent.agent.graph import build_agent_graph
 
-print("初始化...", end=" ", flush=True)
+print("Init...", end=" ", flush=True)
 
 embeddings = create_embeddings(mode="local")
 manager = VectorStoreManager(embeddings, str(resolve_path(settings.chroma_persist_dir)))
@@ -33,7 +33,7 @@ print("就绪\n")
 if len(sys.argv) > 1:
     questions = [" ".join(sys.argv[1:])]
 else:
-    questions = [input("⚖️  请输入问题: ").strip()]
+    questions = [input(">> ").strip()]
 
 for q in questions:
     if not q:
