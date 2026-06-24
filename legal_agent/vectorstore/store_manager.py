@@ -1,7 +1,7 @@
 """Chroma vector store manager for dense retrieval."""
 
 import logging
-from langchain.schema import Document
+from langchain_core.documents import Document
 from langchain.embeddings.base import Embeddings
 
 logger = logging.getLogger(__name__)
@@ -32,7 +32,7 @@ class VectorStoreManager:
         Returns:
             Chroma vector store instance.
         """
-        from langchain_chroma import Chroma
+        from langchain_community.vectorstores import Chroma
 
         store = Chroma.from_documents(
             documents=documents,
@@ -56,7 +56,7 @@ class VectorStoreManager:
         Returns:
             Chroma vector store instance.
         """
-        from langchain_chroma import Chroma
+        from langchain_community.vectorstores import Chroma
 
         return Chroma(
             embedding_function=self._embeddings,

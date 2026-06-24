@@ -4,7 +4,7 @@ Uses RecursiveCharacterTextSplitter with separators ordered for
 Chinese legal text structure (paragraphs → sentences → clauses).
 """
 
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 # Separators ordered by priority for Chinese legal text:
 # 1. Double newline (paragraph / article boundary)
@@ -65,7 +65,7 @@ def split_documents(
     Returns:
         List of langchain.schema.Document with page metadata.
     """
-    from langchain.schema import Document
+    from langchain_core.documents import Document
 
     splitter = create_chinese_splitter(chunk_size, chunk_overlap)
     documents = []

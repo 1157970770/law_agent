@@ -2,7 +2,7 @@
 
 import logging
 from langchain_core.language_models import BaseChatModel
-from langchain.schema import Document
+from langchain_core.documents import Document
 from langchain.chains.combine_documents import create_stuff_documents_chain
 
 from legal_agent.chain.prompts import (

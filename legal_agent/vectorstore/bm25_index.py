@@ -7,7 +7,7 @@ Complements dense (Chroma) retrieval for exact keyword matching:
 """
 
 import logging
-from langchain.schema import Document
+from langchain_core.documents import Document
 
 logger = logging.getLogger(__name__)
 

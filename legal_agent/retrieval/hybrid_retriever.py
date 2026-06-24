@@ -7,7 +7,7 @@ Combines complementary retrieval signals:
 
 import logging
 from collections import defaultdict
-from langchain.schema import Document
+from langchain_core.documents import Document
 from langchain.embeddings.base import Embeddings
 
 logger = logging.getLogger(__name__)
