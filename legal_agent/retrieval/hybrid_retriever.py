@@ -53,18 +53,18 @@ class HybridRetriever:
         dk = dense_k or top_n
         sk = sparse_k or top_n
 
-        # ── Dense retrieval (Chroma) ──
-        dense_results = self._chroma.similarity_search_with_relevance_scores(
-            query, k=dk,
-        )
-        # dense_results: list[(Document, score)]
+        # ── Dense retrieval (Chroma) — returns list[Document] ──
+        dense_docs = self._chroma.similarity_search(query, k=dk)
 
-        # ── Sparse retrieval (BM25) ──
-        sparse_results = self._bm25.search(query, k=sk)
-        # sparse_results: list[(Document, score)]
+        # ── Sparse retrieval (BM25) — returns list[(Document, score)] ──
+        sparse_docs = self._bm25.search(query, k=sk)
+
+        # ── Wrap as rank lists for RRF (rank determined by order) ──
+        dense_ranked = [(d, 0.0) for d in dense_docs]
+        sparse_ranked = [(d, 0.0) for d, _ in sparse_docs]
 
         # ── RRF Fusion ──
-        fused = self._rrf_fusion(dense_results, sparse_results)
+        fused = self._rrf_fusion(dense_ranked, sparse_ranked)
 
         # ── Deduplicate and take top-N ──
         docs = self._deduplicate_top_n(fused, top_n)
@@ -96,10 +96,10 @@ class HybridRetriever:
         all_sparse = []
 
         for q in queries:
-            dense = self._chroma.similarity_search_with_relevance_scores(q, k=top_n)
+            dense_docs = self._chroma.similarity_search(q, k=top_n)
             sparse = self._bm25.search(q, k=top_n)
-            all_dense.extend(dense)
-            all_sparse.extend(sparse)
+            all_dense.extend((d, 0.0) for d in dense_docs)
+            all_sparse.extend((d, 0.0) for d, _ in sparse)
 
         fused = self._rrf_fusion(all_dense, all_sparse)
         return self._deduplicate_top_n(fused, top_n)

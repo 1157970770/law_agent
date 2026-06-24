@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(/d/anaconda/envs/py310env/python -c ' *)",
+      "Bash(/d/anaconda/envs/py310env/python test_full_pipeline.py)",
+      "Bash(rm test_full_pipeline.py)",
+      "Bash(git reset *)",
+      "Bash(git commit -m 'fix\\(agent\\): fix LangGraph state merge and Chroma similarity search *)"
+    ]
+  }
+}

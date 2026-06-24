@@ -1,11 +1,12 @@
-"""Agent tools: wrap retrieval pipeline components as tool functions.
+"""Agent tools: wrap retrieval pipeline components as node functions.
 
 These are used by the LangGraph state graph nodes to perform
 retrieval, re-ranking, generation, and reflection steps.
+
+Each node receives full state and returns full state (with new keys).
 """
 
 import logging
-from langchain_core.documents import Document
 
 logger = logging.getLogger(__name__)
 
@@ -16,18 +17,8 @@ _reranker = None
 _answer_generator = None
 
 
-def init_tools(
-    llm,
-    chroma_store,
-    bm25_index,
-) -> None:
-    """Initialize tool singletons with dependencies.
-
-    Args:
-        llm: DeepSeek Chat or other LLM instance.
-        chroma_store: Chroma vector store.
-        bm25_index: BM25Index instance.
-    """
+def init_tools(llm, chroma_store, bm25_index) -> None:
+    """Initialize tool singletons with dependencies."""
     global _query_optimizer, _hybrid_retriever, _reranker, _answer_generator
 
     from legal_agent.retrieval.query_optimizer import QueryOptimizer
@@ -46,63 +37,64 @@ def init_tools(
     logger.info("Agent tools initialized")
 
 
-# ─── Tool functions ─────────────────────────────────
+# ─── Node functions (each receives state, returns state) ──
 
 
 def optimize_query(state: dict) -> dict:
-    """Node: optimize user query (rewrite + expand + decompose)."""
+    """Optimize user query: rewrite + expand + decompose."""
     query = state["query"]
     plan = _query_optimizer.optimize(query)
-    return {
-        "optimized_queries": plan.all_queries,
-        "query_plan": plan,
-    }
+    state["optimized_queries"] = plan.all_queries
+    state["query_plan"] = plan
+    return state
 
 
 def hybrid_retrieve(state: dict) -> dict:
-    """Node: multi-query hybrid retrieval."""
+    """Multi-query hybrid retrieval (dense + sparse)."""
     queries = state.get("optimized_queries", [state["query"]])
     docs = _hybrid_retriever.retrieve_multi_query(queries)
-    return {"candidate_docs": docs}
+    state["candidate_docs"] = docs
+    return state
 
 
 def rerank(state: dict) -> dict:
-    """Node: Cross-Encoder re-ranking."""
+    """Cross-Encoder re-ranking."""
     query = state["query"]
     docs = state.get("candidate_docs", [])
     reranked = _reranker.rerank(query, docs)
-    return {"reranked_docs": reranked}
+    state["reranked_docs"] = reranked
+    return state
 
 
 def assess_relevance(state: dict) -> dict:
-    """Node: assess whether retrieved documents are sufficient."""
+    """Assess whether retrieved documents are sufficient."""
     query = state["query"]
     docs = state.get("reranked_docs", [])
     attempt = state.get("attempt", 0) + 1
 
     sufficient, reason = _answer_generator.assess_relevance(query, docs)
-    return {
-        "need_refine": not sufficient,
-        "attempt": attempt,
-        "assess_reason": reason,
-    }
+    state["need_refine"] = not sufficient
+    state["attempt"] = attempt
+    state["assess_reason"] = reason
+    return state
 
 
 def generate_answer(state: dict) -> dict:
-    """Node: generate answer from re-ranked documents."""
+    """Generate answer from re-ranked documents."""
     query = state["query"]
     docs = state.get("reranked_docs", [])
     result = _answer_generator.generate(query, docs)
-    return {"answer": result["answer"], "sources": result["sources"]}
+    state["answer"] = result["answer"]
+    state["sources"] = result["sources"]
+    return state
 
 
 def self_reflect(state: dict) -> dict:
-    """Node: self-check answer quality against source documents."""
+    """Self-check answer quality against source documents."""
     query = state["query"]
     answer = state.get("answer", "")
     docs = state.get("reranked_docs", [])
     passed, feedback = _answer_generator.reflect(query, answer, docs)
-    return {
-        "reflection_passed": passed,
-        "reflection_feedback": feedback,
-    }
+    state["reflection_passed"] = passed
+    state["reflection_feedback"] = feedback
+    return state
