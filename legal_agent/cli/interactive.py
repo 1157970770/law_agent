@@ -83,7 +83,7 @@ def load_components():
     bm25 = BM25Index()
     # Retrieve all documents from Chroma to rebuild BM25
     all_docs = chroma_store.get()  # dict with keys: ids, documents, metadatas
-    from langchain.schema import Document
+    from langchain_core.documents import Document
     bm25_docs = []
     for i, text in enumerate(all_docs.get("documents", [])):
         meta = all_docs.get("metadatas", [])[i] if all_docs.get("metadatas") else {}
@@ -163,7 +163,7 @@ def main():
 
     while True:
         try:
-            query = input("⚖️  ").strip()
+            query = input(">> ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\n再见！")
             break
