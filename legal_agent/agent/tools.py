@@ -82,12 +82,18 @@ def assess_relevance(state: dict) -> dict:
 
 
 def generate_answer(state: dict) -> dict:
-    """Generate answer from re-ranked documents."""
+    """Generate answer from re-ranked documents with conversation context."""
     query = state["query"]
     docs = state.get("reranked_docs", [])
-    result = _answer_generator.generate(query, docs)
+    chat_history = state.get("chat_history", [])
+    result = _answer_generator.generate(query, docs, chat_history=chat_history)
     state["answer"] = result["answer"]
     state["sources"] = result["sources"]
+    # Append to conversation history
+    state["chat_history"] = chat_history + [
+        {"role": "user", "content": query},
+        {"role": "assistant", "content": result["answer"]},
+    ]
     return state
 
 

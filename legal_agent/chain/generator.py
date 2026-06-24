@@ -27,12 +27,14 @@ class AnswerGenerator:
         self,
         question: str,
         documents: list[Document],
+        chat_history: list[dict] | None = None,
     ) -> dict:
         """Generate a legal answer based on retrieved documents.
 
         Args:
             question: User's question.
             documents: Re-ranked relevant documents.
+            chat_history: Previous conversation turns (list of {role, content}).
 
         Returns:
             dict with keys: answer, sources
@@ -47,10 +49,21 @@ class AnswerGenerator:
             )
         context = "\n\n---\n\n".join(context_parts)
 
-        # Format prompt
+        # Build conversation history for context
+        history_text = ""
+        if chat_history:
+            lines = []
+            for turn in chat_history[-6:]:
+                role = "User" if turn["role"] == "user" else "Assistant"
+                lines.append(f"{role}: {turn['content'][:300]}")
+            if lines:
+                history_text = "## Conversation history\n" + "\n".join(lines) + "\n\n"
+
+        question_with_context = history_text + question if history_text else question
+
         prompt_text = ANSWER_PROMPT.format(
             context=context,
-            question=question,
+            question=question_with_context,
         )
 
         response = self._llm.invoke(prompt_text)
@@ -73,6 +86,48 @@ class AnswerGenerator:
             "answer": response.content.strip(),
             "sources": sources,
         }
+
+    def generate_stream(
+        self,
+        question: str,
+        documents: list[Document],
+        chat_history: list[dict] | None = None,
+    ):
+        """Stream answer tokens one by one.
+
+        Yields str tokens. The caller is responsible for aggregating
+        the full answer and building sources from the documents.
+        """
+        # Build context
+        context_parts = []
+        for i, doc in enumerate(documents, start=1):
+            page = doc.metadata.get("page", "?")
+            source = doc.metadata.get("source", "刑法")
+            context_parts.append(
+                f"[参考{i}] 《{source}》第{page}页\n{doc.page_content}"
+            )
+        context = "\n\n---\n\n".join(context_parts)
+
+        # Build conversation history
+        history_text = ""
+        if chat_history:
+            lines = []
+            for turn in chat_history[-6:]:
+                role = "User" if turn["role"] == "user" else "Assistant"
+                lines.append(f"{role}: {turn['content'][:300]}")
+            if lines:
+                history_text = "## Conversation history\n" + "\n".join(lines) + "\n\n"
+
+        question_with_context = history_text + question if history_text else question
+
+        prompt_text = ANSWER_PROMPT.format(
+            context=context,
+            question=question_with_context,
+        )
+
+        for chunk in self._llm.stream(prompt_text):
+            if chunk.content:
+                yield chunk.content
 
     def assess_relevance(
         self,
