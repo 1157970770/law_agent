@@ -12,6 +12,15 @@ import streamlit as st
 import warnings
 warnings.filterwarnings("ignore")
 
+# Import core components at module level to avoid Streamlit cache staleness
+from legal_agent.config import settings, resolve_path
+from legal_agent.embeddings.embedding_factory import create_embeddings
+from legal_agent.vectorstore.store_manager import VectorStoreManager
+from legal_agent.vectorstore.bm25_index import BM25Index
+from legal_agent.agent.tools import init_tools
+from legal_agent.agent.graph import build_agent_graph
+from langchain_deepseek import ChatDeepSeek
+
 # ── Page config ──
 
 st.set_page_config(
@@ -238,13 +247,6 @@ hr {
 @st.cache_resource(show_spinner=False)
 def load_agent():
     """Load all components and return compiled agent graph."""
-    from legal_agent.config import settings, resolve_path
-    from legal_agent.embeddings.embedding_factory import create_embeddings
-    from legal_agent.vectorstore.store_manager import VectorStoreManager
-    from legal_agent.vectorstore.bm25_index import BM25Index
-    from legal_agent.agent.tools import init_tools
-    from legal_agent.agent.graph import build_agent_graph
-
     with st.spinner("加载嵌入模型..."):
         embeddings = create_embeddings(mode=settings.embedding_mode)
 
@@ -256,7 +258,6 @@ def load_agent():
         bm25 = BM25Index.load(str(resolve_path("data/bm25_index.pkl")))
 
     with st.spinner("初始化 LLM..."):
-        from langchain_deepseek import ChatDeepSeek
         llm = ChatDeepSeek(model=settings.llm_model_name, temperature=settings.llm_temperature,
                            max_tokens=settings.llm_max_tokens)
 
