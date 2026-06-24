@@ -95,3 +95,7 @@ class BM25Index:
         if max_s == min_s:
             return [(doc, 1.0) for doc, _ in results]
         return [(doc, (score - min_s) / (max_s - min_s)) for doc, score in results]
+    @staticmethod
+    def load(file_path):
+        with open(file_path, "rb") as f:
+            return pickle.load(f)
