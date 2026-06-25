@@ -571,6 +571,44 @@ for i, msg in enumerate(st.session_state.messages):
                         st.caption(s.get("snippet", "")[:200])
                         st.divider()
 
+            # ── Related case judgments ──
+            related_cases = msg.get("related_cases", [])
+            if related_cases:
+                st.divider()
+                st.caption(f"📋 相关真实判例 · {len(related_cases)} 条")
+                case_cols = st.columns(min(len(related_cases), 2))
+                for j, case in enumerate(related_cases):
+                    with case_cols[j % 2]:
+                        charge = case.get("accusation", "未知")
+                        fact = case.get("fact_preview", "")[:120]
+                        term = case.get("term", "")
+                        fine = case.get("fine", 0)
+                        # Build verdict badge
+                        badges = []
+                        if case.get("death"):
+                            badges.append("死刑")
+                        elif case.get("life"):
+                            badges.append("无期")
+                        elif term:
+                            badges.append(term)
+                        if fine:
+                            badges.append(f"罚金{fine:.0f}元")
+                        verdict = " · ".join(badges) if badges else "详见详情"
+
+                        with st.container():
+                            st.markdown(
+                                f'<div style="background:#1c212a;border:1px solid #2a3240;'
+                                f'border-radius:8px;padding:0.8rem;margin-bottom:0.5rem;">'
+                                f'<span style="color:#c43a31;font-weight:600;">{charge}</span>'
+                                f'<span style="color:#8b8579;font-size:0.85rem;"> · {verdict}</span>'
+                                f'<p style="color:#e3d9c8;font-size:0.9rem;margin-top:0.4rem;">{fact}</p>'
+                                f'</div>',
+                                unsafe_allow_html=True,
+                            )
+                            if st.button("📄 查看详情", key=f"case_btn_{real_idx}_{j}"):
+                                st.session_state.selected_case_id = case["id"]
+                                st.switch_page("pages/case_detail.py")
+
             # ── Suggested follow-up questions (last assistant message only) ──
             is_last = (real_idx == len(st.session_state.messages) - 1)
             if is_last and not search_query:
@@ -596,7 +634,7 @@ for i, msg in enumerate(st.session_state.messages):
 # Chat Input & Streaming
 # ═══════════════════════════════════════════════════════════════
 
-from legal_agent.agent.tools import _answer_generator
+from legal_agent.agent.tools import _answer_generator, _case_retriever
 
 
 def build_sources_from_docs(documents: list) -> list[dict]:
@@ -807,42 +845,9 @@ if question:
                             st.caption(s.get("snippet", "")[:200])
 
             # ── Related Cases ──
-            related_cases = pipeline_state.get("related_cases", [])
-            if related_cases:
-                st.divider()
-                st.caption(f"📋 相关真实判例 · {len(related_cases)} 条")
-                case_cols = st.columns(min(len(related_cases), 2))
-                for j, case in enumerate(related_cases):
-                    with case_cols[j % 2]:
-                        charge = case.get("accusation", "未知")
-                        fact = case.get("fact_preview", case.get("fact", ""))[:120]
-                        term = case.get("term", "")
-                        fine = case.get("fine", 0)
-                        # Build verdict badge
-                        badges = []
-                        if case.get("death"):
-                            badges.append("死刑")
-                        elif case.get("life"):
-                            badges.append("无期")
-                        elif term:
-                            badges.append(term)
-                        if fine:
-                            badges.append(f"罚金{fine:.0f}元")
-                        verdict = " · ".join(badges) if badges else "详见详情"
-
-                        with st.container():
-                            st.markdown(
-                                f'<div style="background:#1c212a;border:1px solid #2a3240;'
-                                f'border-radius:8px;padding:0.8rem;margin-bottom:0.5rem;">'
-                                f'<span style="color:#c43a31;font-weight:600;">{charge}</span>'
-                                f'<span style="color:#8b8579;font-size:0.85rem;"> · {verdict}</span>'
-                                f'<p style="color:#e3d9c8;font-size:0.9rem;margin-top:0.4rem;">{fact}</p>'
-                                f'</div>',
-                                unsafe_allow_html=True,
-                            )
-                            if st.button("📄 查看详情", key=f"case_btn_{real_idx}_{j}"):
-                                st.session_state.selected_case_id = case["id"]
-                                st.switch_page("pages/case_detail.py")
+            related_cases_raw = pipeline_state.get("related_cases", [])
+            # Format case fields for UI rendering
+            related_cases = _case_retriever.format_for_ui(related_cases_raw) if related_cases_raw else []
 
             # ── Suggested questions ──
             if not cache_entry:
@@ -879,6 +884,7 @@ if question:
                 "content": full_answer,
                 "sources": sources,
                 "suggestions": suggestions,
+                "related_cases": related_cases,
             }
 
             fb_val = st.session_state.get(f"fb_{real_idx}")
