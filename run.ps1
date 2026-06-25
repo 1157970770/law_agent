@@ -15,14 +15,19 @@ Write-Host "  中国刑法 Agentic RAG 问答系统" -ForegroundColor Yellow
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 
-# Check if data exists
-if (-not (Test-Path "data\chroma_db")) {
-    Write-Host "[!] 向量库不存在，开始摄入数据..." -ForegroundColor Red
-    & $python scripts/ingest.py
+# Check if knowledge base exists (manifest or chroma_db)
+$kb_ready = (Test-Path "data\kb_manifest.json") -or (Test-Path "data\chroma_db")
+if (-not $kb_ready) {
+    Write-Host "[!] 知识库未初始化，开始摄入数据..." -ForegroundColor Red
+    & $python scripts/ingest.py --full
     if ($LASTEXITCODE -ne 0) {
         Write-Host "摄入失败，请检查错误信息" -ForegroundColor Red
         exit 1
     }
+} elseif (-not (Test-Path "data\kb_manifest.json") -and (Test-Path "data\chroma_db")) {
+    # Old KB without manifest — run incremental to create manifest
+    Write-Host "[i] 检测到旧版知识库，创建清单文件..." -ForegroundColor Yellow
+    & $python scripts/ingest.py --incremental
 }
 
 Write-Host "启动 Web 界面..." -ForegroundColor Green

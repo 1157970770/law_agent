@@ -29,6 +29,7 @@ class AnswerGenerator:
         question: str,
         documents: list[Document],
         chat_history: list[dict] | None = None,
+        case_context: str = "",
     ) -> dict:
         """Generate a legal answer based on retrieved documents.
 
@@ -36,6 +37,7 @@ class AnswerGenerator:
             question: User's question.
             documents: Re-ranked relevant documents.
             chat_history: Previous conversation turns (list of {role, content}).
+            case_context: Optional pre-formatted real case judgment references.
 
         Returns:
             dict with keys: answer, sources
@@ -44,16 +46,20 @@ class AnswerGenerator:
         context_parts = []
         for i, doc in enumerate(documents, start=1):
             page = doc.metadata.get("page", "?")
-            source = doc.metadata.get("source", "刑法")
+            law_name = doc.metadata.get("law_name") or doc.metadata.get("source", "法律")
             art = doc.metadata.get("article_no", "")
             crime = doc.metadata.get("crime_name", "")
-            header = f"[参考{i}] 《{source}》"
+            header = f"[参考{i}] 《{law_name}》"
             if art:
                 header += f" {art}"
             if crime:
                 header += f" 【{crime}】"
             context_parts.append(f"{header} 第{page}页\n{doc.page_content}")
         context = "\n\n---\n\n".join(context_parts)
+
+        # Append real case judgments if available
+        if case_context:
+            context += "\n\n# 相关真实判例\n" + case_context
 
         # Build conversation history for context
         history_text = ""
@@ -84,9 +90,10 @@ class AnswerGenerator:
             if key not in seen_articles:
                 seen_articles.add(key)
                 sources.append({
-                    "source": doc.metadata.get("source", "刑法"),
+                    "source": doc.metadata.get("law_name") or doc.metadata.get("source", "法律"),
                     "page": page,
                     "article_no": art,
+                    "law_category": doc.metadata.get("law_category", ""),
                     "crime_name": doc.metadata.get("crime_name", ""),
                     "snippet": doc.page_content[:200],
                     "rerank_score": doc.metadata.get("rerank_score"),
@@ -102,6 +109,7 @@ class AnswerGenerator:
         question: str,
         documents: list[Document],
         chat_history: list[dict] | None = None,
+        case_context: str = "",
     ):
         """Stream answer tokens, capture suggestions inline.
 
@@ -119,11 +127,20 @@ class AnswerGenerator:
         context_parts = []
         for i, doc in enumerate(documents, start=1):
             page = doc.metadata.get("page", "?")
-            source = doc.metadata.get("source", "刑法")
-            context_parts.append(
-                f"[参考{i}] 《{source}》第{page}页\n{doc.page_content}"
-            )
+            law_name = doc.metadata.get("law_name") or doc.metadata.get("source", "法律")
+            art = doc.metadata.get("article_no", "")
+            crime = doc.metadata.get("crime_name", "")
+            header = f"[参考{i}] 《{law_name}》"
+            if art:
+                header += f" {art}"
+            if crime:
+                header += f" 【{crime}】"
+            context_parts.append(f"{header} 第{page}页\n{doc.page_content}")
         context = "\n\n---\n\n".join(context_parts)
+
+        # Append real case judgments if available
+        if case_context:
+            context += "\n\n# 相关真实判例\n" + case_context
 
         # Build conversation history
         history_text = ""

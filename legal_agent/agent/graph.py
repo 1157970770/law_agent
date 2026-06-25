@@ -1,8 +1,8 @@
 """LangGraph StateGraph for Agentic RAG pipeline.
 
 Pipeline:
-  input_guard → classify_question
-    ├─ "simple" → optimize → hybrid → rerank → (ready for streaming)
+  input_guard → detect_domains → classify_question
+    ├─ "simple" → hybrid → rerank → (ready for streaming)
     └─ "complex" → optimize → hybrid → rerank → accumulate
                   → assess_relevance
                     ├─ sufficient → (ready for streaming)
@@ -50,10 +50,12 @@ def build_pipeline_graph():
         optimize_query,
         hybrid_retrieve,
         rerank,
+        retrieve_cases,
         accumulate_docs,
         assess_relevance,
         refine_query,
         input_guard,
+        detect_domains,
         route_after_assess,
     )
 
@@ -61,10 +63,12 @@ def build_pipeline_graph():
 
     # ── Nodes ──
     workflow.add_node("input_guard", input_guard)
+    workflow.add_node("detect_domains", detect_domains)
     workflow.add_node("classify_question", classify_question)
     workflow.add_node("optimize_query", optimize_query)
     workflow.add_node("hybrid_retrieve", hybrid_retrieve)
     workflow.add_node("rerank", rerank)
+    workflow.add_node("retrieve_cases", retrieve_cases)
     workflow.add_node("accumulate_docs", accumulate_docs)
     workflow.add_node("assess_relevance", assess_relevance)
     workflow.add_node("refine_query", refine_query)
@@ -72,12 +76,13 @@ def build_pipeline_graph():
     # ── Entry ──
     workflow.set_entry_point("input_guard")
 
-    # Blocked → END
+    # Blocked → END, else → detect_domains → classify_question
     workflow.add_conditional_edges(
         "input_guard",
-        lambda s: "blocked" if s.get("blocked") else "classify",
-        {"blocked": END, "classify": "classify_question"},
+        lambda s: "blocked" if s.get("blocked") else "proceed",
+        {"blocked": END, "proceed": "detect_domains"},
     )
+    workflow.add_edge("detect_domains", "classify_question")
 
     # ── Route: simple → skip optimize (no decompose needed) ──
     # Complex → full optimize for sub-queries and expansions
@@ -92,14 +97,15 @@ def build_pipeline_graph():
 
     # Complex: optimize → hybrid → rerank
     workflow.add_edge("optimize_query", "hybrid_retrieve")
-    # Shared: hybrid → rerank
+    # Shared: hybrid → rerank → retrieve_cases
     workflow.add_edge("hybrid_retrieve", "rerank")
+    workflow.add_edge("rerank", "retrieve_cases")
 
-    # ── Branch after rerank ──
-    # Simple: → END (caller streams from reranked_docs)
+    # ── Branch after retrieve_cases ──
+    # Simple: → END (caller streams from reranked_docs + related_cases)
     # Complex: → accumulate → assess → (loop or END)
     workflow.add_conditional_edges(
-        "rerank",
+        "retrieve_cases",
         lambda s: "accumulate" if s.get("route") == "complex" else "done",
         {"accumulate": "accumulate_docs", "done": END},
     )

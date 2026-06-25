@@ -128,7 +128,8 @@ class CrossEncoderReranker:
 
         parts = []
         if article_no:
-            parts.append(f"《刑法》{article_no}")
+            law_name = doc.metadata.get("law_name", "法律")
+            parts.append(f"《{law_name}》{article_no}")
         if crime_name:
             parts.append(f"【{crime_name}】")
         if chapter:

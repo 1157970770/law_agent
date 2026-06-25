@@ -39,6 +39,7 @@ class HybridRetriever:
         top_n: int = 20,
         dense_k: int | None = None,
         sparse_k: int | None = None,
+        categories: list[str] | None = None,
     ) -> list[Document]:
         """Retrieve documents using both dense and sparse paths.
 
@@ -47,6 +48,9 @@ class HybridRetriever:
             top_n: Number of documents to return after fusion.
             dense_k: Documents to fetch from Chroma (defaults to top_n).
             sparse_k: Documents to fetch from BM25 (defaults to top_n).
+            categories: Optional law categories to filter by
+                (Chroma metadata filter + BM25 post-filter).
+                None = no filter, search all categories.
 
         Returns:
             Deduplicated, RRF-fused list of Documents.
@@ -54,11 +58,24 @@ class HybridRetriever:
         dk = dense_k or top_n
         sk = sparse_k or top_n
 
-        # ── Dense retrieval (Chroma) — returns list[Document] ──
-        dense_docs = self._chroma.similarity_search(query, k=dk)
+        # ── Dense retrieval (Chroma) — category-aware ──
+        if categories:
+            filter_cond = {"law_category": {"$in": categories}}
+            dense_docs = self._chroma.similarity_search(
+                query, k=dk, filter=filter_cond,
+            )
+        else:
+            dense_docs = self._chroma.similarity_search(query, k=dk)
 
-        # ── Sparse retrieval (BM25) — returns list[(Document, score)] ──
-        sparse_docs = self._bm25.search(query, k=sk)
+        # ── Sparse retrieval (BM25) — category post-filter ──
+        sparse_raw = self._bm25.search(query, k=sk)
+        if categories:
+            sparse_docs = [
+                (doc, score) for doc, score in sparse_raw
+                if doc.metadata.get("law_category") in categories
+            ]
+        else:
+            sparse_docs = [(d, s) for d, s in sparse_raw]
 
         # ── Wrap as rank lists for RRF (rank determined by order) ──
         dense_ranked = [(d, 0.0) for d in dense_docs]
@@ -80,6 +97,7 @@ class HybridRetriever:
         self,
         queries: list[str],
         top_n: int = 20,
+        categories: list[str] | None = None,
     ) -> list[Document]:
         """Retrieve for multiple query variants and merge results.
 
@@ -91,6 +109,7 @@ class HybridRetriever:
         Args:
             queries: List of optimized query strings.
             top_n: Final document count after merging.
+            categories: Optional law categories to filter by.
 
         Returns:
             Merged, deduplicated list of Documents.
@@ -113,9 +132,22 @@ class HybridRetriever:
             except Exception:
                 pass
 
-            # Cache miss — run actual search
-            dense = self._chroma.similarity_search(q, k=top_n)
-            sparse = self._bm25.search(q, k=top_n)
+            # Cache miss — run actual search with category filter
+            if categories:
+                filter_cond = {"law_category": {"$in": categories}}
+                dense = self._chroma.similarity_search(
+                    q, k=top_n, filter=filter_cond,
+                )
+            else:
+                dense = self._chroma.similarity_search(q, k=top_n)
+            sparse_raw = self._bm25.search(q, k=top_n)
+            if categories:
+                sparse = [
+                    (doc, score) for doc, score in sparse_raw
+                    if doc.metadata.get("law_category") in categories
+                ]
+            else:
+                sparse = [(d, s) for d, s in sparse_raw]
 
             # L2 cache write
             try:

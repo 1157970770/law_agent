@@ -19,11 +19,12 @@ _query_optimizer = None
 _hybrid_retriever = None
 _reranker = None
 _answer_generator = None
+_case_retriever = None
 
 
 def init_tools(llm, chroma_store, bm25_index) -> None:
     """Initialize tool singletons with dependencies."""
-    global _llm, _query_optimizer, _hybrid_retriever, _reranker, _answer_generator
+    global _llm, _query_optimizer, _hybrid_retriever, _reranker, _answer_generator, _case_retriever
 
     from legal_agent.retrieval.query_optimizer import QueryOptimizer
     from legal_agent.retrieval.hybrid_retriever import HybridRetriever
@@ -40,7 +41,11 @@ def init_tools(llm, chroma_store, bm25_index) -> None:
         max_length=getattr(settings, "reranker_max_length", 1024),
     )
     _answer_generator = AnswerGenerator(llm)
-    logger.info("Agent tools initialized")
+
+    # Case retriever (lazy-init — waits for DB to be ready)
+    from legal_agent.case_db.retriever import CaseRetriever
+    _case_retriever = CaseRetriever()
+    logger.info("Agent tools initialized (case DB: %d cases)", _case_retriever.case_count())
 
     # Pre-warm CrossEncoder model in background thread.
     import threading
@@ -66,9 +71,18 @@ def optimize_query(state: dict) -> dict:
 
 
 def hybrid_retrieve(state: dict) -> dict:
-    """Multi-query hybrid retrieval (dense + sparse)."""
+    """Multi-query hybrid retrieval (dense + sparse), category-aware.
+
+    Uses domains from detect_domains node to filter Chroma + BM25 results.
+    Falls back to full search if no domains are set.
+    """
     queries = state.get("optimized_queries", [state["query"]])
-    docs = _hybrid_retriever.retrieve_multi_query(queries, top_n=settings.hybrid_top_n)
+    categories = state.get("domains")  # from detect_domains node
+    docs = _hybrid_retriever.retrieve_multi_query(
+        queries,
+        top_n=settings.hybrid_top_n,
+        categories=categories,
+    )
     state["candidate_docs"] = docs
     return state
 
@@ -88,6 +102,34 @@ def rerank(state: dict) -> dict:
     docs = state.get("candidate_docs", [])
     reranked = _reranker.rerank(search_query, docs, top_k=settings.reranker_top_k)
     state["reranked_docs"] = reranked
+    return state
+
+
+def retrieve_cases(state: dict) -> dict:
+    """Retrieve related real case judgments by article numbers in retrieved docs.
+
+    Runs after rerank. Extracts article numbers from reranked documents,
+    queries the local SQLite case database, and attaches matching cases
+    to the state for prompt enrichment and UI display.
+
+    Gracefully degrades if the case database is empty or unavailable.
+    """
+    docs = state.get("reranked_docs", [])
+    if not docs:
+        return state
+
+    try:
+        cases = _case_retriever.retrieve_by_documents(
+            docs, top_k=getattr(settings, "case_max_references", 3)
+        )
+        state["related_cases"] = cases
+        # Also build case context for the generator
+        state["case_context"] = _case_retriever.format_for_context(cases)
+    except Exception:
+        logger.warning("Case retrieval failed — continuing without cases", exc_info=True)
+        state["related_cases"] = []
+        state["case_context"] = ""
+
     return state
 
 
@@ -323,14 +365,15 @@ def input_guard(state: dict) -> dict:
             state["blocked"] = True
             state["block_reason"] = "off_topic"
             state["answer"] = (
-                '你好！我是**中国刑法问答助手**，专注于《中华人民共和国刑法》相关问题的解答。\n\n'
+                '你好！我是**中国法律智能问答助手**，专注于中国法律问题的解答。\n\n'
                 '你可以问我：\n'
-                '- 罪名构成要件（如「盗窃罪怎么认定」）\n'
-                '- 量刑标准（如「故意伤害致人重伤判几年」）\n'
-                '- 法条解释（如「刑法第二十条是什么」）\n'
-                '- 罪名比较（如「抢劫和抢夺有什么区别」）\n'
-                '- 案例分析（如「正当防卫的认定条件」）\n\n'
-                '请提出你的刑法问题，我会尽力解答。'
+                '- 刑法问题（如「盗窃罪怎么认定」「正当防卫的条件」）\n'
+                '- 民事问题（如「买卖合同违约如何赔偿」「离婚财产分割」）\n'
+                '- 行政问题（如「交通违章罚款不服怎么办」「行政复议流程」）\n'
+                '- 商法/经济法（如「公司股东权利」「商标侵权认定」）\n'
+                '- 劳动与社会保障（如「工伤认定标准」「劳动合同纠纷」）\n'
+                '- 其他法律领域的问题，我会尽力解答。\n\n'
+                '请提出你的法律问题。'
             )
             return state
 
@@ -363,14 +406,14 @@ def input_guard(state: dict) -> dict:
             state["blocked"] = True
             state["block_reason"] = "off_topic"
             state["answer"] = (
-                '我是**中国刑法问答助手**，只能回答与《中华人民共和国刑法》相关的问题。\n\n'
+                '我是**中国法律智能问答助手**，专注于中国法律问题的解答。\n\n'
                 '你可以问我：\n'
-                '- 罪名构成要件（如「盗窃罪怎么认定」）\n'
-                '- 量刑标准（如「故意伤害致人重伤判几年」）\n'
-                '- 法条解释（如「刑法第二十条是什么」）\n'
-                '- 罪名比较（如「抢劫和抢夺有什么区别」）\n'
-                '- 案例分析（如「正当防卫的认定条件」）\n\n'
-                '请提出你的刑法问题。'
+                '- 刑法问题（如「盗窃罪怎么认定」「正当防卫的条件」）\n'
+                '- 民事问题（如「买卖合同违约如何赔偿」「离婚财产分割」）\n'
+                '- 行政问题（如「交通违章罚款不服怎么办」「行政复议流程」）\n'
+                '- 商法/经济法（如「公司股东权利」「商标侵权认定」）\n'
+                '- 劳动与社会保障（如「工伤认定标准」「劳动合同纠纷」）\n\n'
+                '请提出你的法律问题。'
             )
             logger.info("Input guard (LLM) off-topic: %s", query[:80])
             return state
@@ -379,6 +422,36 @@ def input_guard(state: dict) -> dict:
         logger.exception("Input guard LLM check failed, allowing through")
 
     state["blocked"] = False
+    return state
+
+
+def detect_domains(state: dict) -> dict:
+    """Pre-retrieval domain classification step.
+
+    Runs after input_guard and before classify_question.
+    Identifies which legal domains the question involves,
+    setting state["domains"] for category-aware retrieval.
+
+    Uses fast keyword matching by default; LLM fallback for
+    ambiguous cases per settings.domain_classifier_method.
+    """
+    from legal_agent.retrieval.domain_classifier import DomainClassifier
+
+    query = state["query"]
+    method = getattr(settings, "domain_classifier_method", "hybrid")
+    classifier = DomainClassifier(_llm if method != "keyword" else None)
+
+    domains = classifier.primary_domains(query, method=method)
+    domain_scores = classifier.classify(query, method=method)
+
+    state["domains"] = domains
+    state["domain_scores"] = domain_scores
+
+    logger.debug(
+        "Domain classifier [%s]: %s → %s (scores: %s)",
+        method, query[:60], domains,
+        {k: round(v, 2) for k, v in sorted(domain_scores.items(), key=lambda x: -x[1])[:3]},
+    )
     return state
 
 
@@ -417,7 +490,7 @@ def output_guard(state: dict) -> dict:
     if not has_citations:
         warning = (
             "\n\n**⚠️ 注意：** 以上分析未引用具体法条，"
-            "建议查阅《刑法》相关条文以核实准确性。"
+            "建议查阅相关法律条文以核实准确性。"
         )
         answer += warning
         checks.append("missing_citations")

@@ -319,6 +319,67 @@ class RedisCache:
             logger.debug("clear_all failed", exc_info=True)
         return 0
 
+    def invalidate_kb(self) -> int:
+        """Clear caches invalidated by knowledge base changes.
+
+        KB changes (new/updated/deleted laws) make L1 (full query)
+        and L2 (sub-query) caches stale — the same question may now
+        retrieve different documents.
+
+        L3 (embedding) cache is NOT cleared — the embedding model
+        hasn't changed, so query→vector mappings remain valid.
+
+        Returns total number of keys cleared.
+        """
+        r = self.client
+        if r is None:
+            return 0
+        cleared = 0
+        try:
+            # Clear L1: all full query caches
+            l1_keys = r.keys("qa:full:*")
+            if l1_keys:
+                cleared += r.delete(*l1_keys)
+
+            # Clear L2: all sub-query caches (dense + sparse)
+            l2_keys = r.keys("qa:subq:*")
+            if l2_keys:
+                cleared += r.delete(*l2_keys)
+
+            # L3 (qa:embed:*) intentionally preserved
+            if cleared:
+                logger.info("Cache invalidated (KB change): %d keys cleared", cleared)
+        except Exception:
+            logger.debug("invalidate_kb failed", exc_info=True)
+        return cleared
+
+    def invalidate_by_query(self, query: str) -> int:
+        """Clear all cache entries related to a specific query.
+
+        Useful when a user reports a bad answer and we want to
+        force a fresh retrieval on next ask.
+
+        Returns number of keys cleared.
+        """
+        r = self.client
+        if r is None:
+            return 0
+        qhash = _hash(query)
+        cleared = 0
+        try:
+            patterns = [
+                f"qa:full:{qhash}",
+                f"qa:subq:{qhash}:*",
+                f"qa:embed:{qhash}",
+            ]
+            for pattern in patterns:
+                keys = r.keys(pattern)
+                if keys:
+                    cleared += r.delete(*keys)
+        except Exception:
+            logger.debug("invalidate_by_query failed", exc_info=True)
+        return cleared
+
     def stats(self) -> dict[str, Any]:
         """Return cache statistics for monitoring."""
         r = self.client
