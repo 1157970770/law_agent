@@ -42,6 +42,7 @@ class CrossEncoderReranker:
             self._model = CrossEncoder(
                 self._model_name,
                 max_length=512,
+                local_files_only=True,
             )
         return self._model
 

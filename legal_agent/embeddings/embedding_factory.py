@@ -16,7 +16,9 @@ class LocalChineseEmbeddings(Embeddings):
 
     def __init__(self, model_name: str = "shibing624/text2vec-base-chinese"):
         from sentence_transformers import SentenceTransformer
-        self._model = SentenceTransformer(model_name)
+        import os
+        os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+        self._model = SentenceTransformer(model_name, local_files_only=True)
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         embeddings = self._model.encode(

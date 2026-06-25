@@ -85,7 +85,7 @@ st.markdown("""
     caret-color: var(--verm) !important; padding: 0.75rem 1rem !important;
 }
 .stChatInput textarea::placeholder { color: var(--aged) !important; }
-.stChatInput textarea:focus { border-color: var(--verm) !important; box-shadow: 0 0 0 2px var(--verm-dim) !important; }
+.stChatInput textarea:focus { border-color: var(--bdr) !important; box-shadow: none !important; }
 
 /* ── Messages ── */
 .stChatMessage { background: transparent !important; padding: 0.4rem 0 !important; margin-bottom: 0.25rem !important; }
@@ -204,8 +204,8 @@ def new_chat():
 # ═══════════════════════════════════════════════════════════════
 
 @st.cache_resource(show_spinner=False)
-def load_agent():
-    """One-time init: returns (graph, memory, retrieval_graph, llm)."""
+def load_heavy_models():
+    """One-time init for heavy models (cached across runs)."""
     with st.spinner("Embedding..."):
         embeddings = create_embeddings(mode=settings.embedding_mode)
 
@@ -222,24 +222,31 @@ def load_agent():
         bm25._corpus = data["corpus"]
         bm25._bm25 = BM25Okapi(bm25._corpus)
 
-    with st.spinner("LLM..."):
-        llm = ChatDeepSeek(
-            model=settings.llm_model_name,
-            temperature=settings.llm_temperature,
-            max_tokens=settings.llm_max_tokens,
-        )
-
-    with st.spinner("Graph..."):
-        from legal_agent.agent.tools import init_tools
-        from legal_agent.agent.graph import build_agent_graph, build_retrieval_graph
-        init_tools(llm, store, bm25)
-        graph, memory = build_agent_graph()
-        retrieval_graph = build_retrieval_graph()
-
-    return graph, memory, retrieval_graph, llm
+    return store, bm25
 
 
-graph, memory, retrieval_graph, llm = load_agent()
+def create_llm():
+    """Create a fresh LLM client (NOT cached — avoids httpx client closure)."""
+    return ChatDeepSeek(
+        model=settings.llm_model_name,
+        temperature=settings.llm_temperature,
+        max_tokens=settings.llm_max_tokens,
+    )
+
+
+def build_graphs(llm, store, bm25):
+    """Build LangGraph instances (NOT cached — reuses cached models)."""
+    from legal_agent.agent.tools import init_tools
+    from legal_agent.agent.graph import build_agent_graph, build_retrieval_graph
+    init_tools(llm, store, bm25)
+    graph, memory = build_agent_graph()
+    retrieval_graph = build_retrieval_graph()
+    return graph, memory, retrieval_graph
+
+
+store, bm25 = load_heavy_models()
+llm = create_llm()
+graph, memory, retrieval_graph = build_graphs(llm, store, bm25)
 
 # ═══════════════════════════════════════════════════════════════
 # Helpers
