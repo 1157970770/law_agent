@@ -8,6 +8,7 @@ from legal_agent.chain.prompts import (
     ANSWER_PROMPT,
     REFLECT_PROMPT,
     ASSESS_SYSTEM,
+    SUGGESTIONS_DELIMITER,
 )
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ class AnswerGenerator:
         question: str,
         documents: list[Document],
         chat_history: list[dict] | None = None,
+        case_context: str = "",
     ) -> dict:
         """Generate a legal answer based on retrieved documents.
 
@@ -35,19 +37,29 @@ class AnswerGenerator:
             question: User's question.
             documents: Re-ranked relevant documents.
             chat_history: Previous conversation turns (list of {role, content}).
+            case_context: Optional pre-formatted real case judgment references.
 
         Returns:
             dict with keys: answer, sources
         """
-        # Build context from documents
+        # Build context with structured legal metadata
         context_parts = []
         for i, doc in enumerate(documents, start=1):
             page = doc.metadata.get("page", "?")
-            source = doc.metadata.get("source", "刑法")
-            context_parts.append(
-                f"[参考{i}] 《{source}》第{page}页\n{doc.page_content}"
-            )
+            law_name = doc.metadata.get("law_name") or doc.metadata.get("source", "法律")
+            art = doc.metadata.get("article_no", "")
+            crime = doc.metadata.get("crime_name", "")
+            header = f"[参考{i}] 《{law_name}》"
+            if art:
+                header += f" {art}"
+            if crime:
+                header += f" 【{crime}】"
+            context_parts.append(f"{header} 第{page}页\n{doc.page_content}")
         context = "\n\n---\n\n".join(context_parts)
+
+        # Append real case judgments if available
+        if case_context:
+            context += "\n\n# 相关真实判例\n" + case_context
 
         # Build conversation history for context
         history_text = ""
@@ -70,14 +82,19 @@ class AnswerGenerator:
 
         # Extract sources from metadata
         sources = []
-        seen_pages = set()
+        seen_articles = set()
         for doc in documents:
+            art = doc.metadata.get("article_no", "")
             page = doc.metadata.get("page", "?")
-            if page not in seen_pages:
-                seen_pages.add(page)
+            key = art or page
+            if key not in seen_articles:
+                seen_articles.add(key)
                 sources.append({
-                    "source": doc.metadata.get("source", "刑法"),
+                    "source": doc.metadata.get("law_name") or doc.metadata.get("source", "法律"),
                     "page": page,
+                    "article_no": art,
+                    "law_category": doc.metadata.get("law_category", ""),
+                    "crime_name": doc.metadata.get("crime_name", ""),
                     "snippet": doc.page_content[:200],
                     "rerank_score": doc.metadata.get("rerank_score"),
                 })
@@ -92,21 +109,38 @@ class AnswerGenerator:
         question: str,
         documents: list[Document],
         chat_history: list[dict] | None = None,
+        case_context: str = "",
     ):
-        """Stream answer tokens one by one.
+        """Stream answer tokens, capture suggestions inline.
 
-        Yields str tokens. The caller is responsible for aggregating
-        the full answer and building sources from the documents.
+        The LLM is prompted to output answer text followed by
+        ``---SUGGESTIONS---`` and 3 follow-up questions.
+        This method streams answer tokens, detects the delimiter,
+        and stores parsed suggestions in ``self.suggestions``.
+
+        Yields:
+            str tokens for the answer portion only.
         """
+        self.suggestions: list[str] = []
+
         # Build context
         context_parts = []
         for i, doc in enumerate(documents, start=1):
             page = doc.metadata.get("page", "?")
-            source = doc.metadata.get("source", "刑法")
-            context_parts.append(
-                f"[参考{i}] 《{source}》第{page}页\n{doc.page_content}"
-            )
+            law_name = doc.metadata.get("law_name") or doc.metadata.get("source", "法律")
+            art = doc.metadata.get("article_no", "")
+            crime = doc.metadata.get("crime_name", "")
+            header = f"[参考{i}] 《{law_name}》"
+            if art:
+                header += f" {art}"
+            if crime:
+                header += f" 【{crime}】"
+            context_parts.append(f"{header} 第{page}页\n{doc.page_content}")
         context = "\n\n---\n\n".join(context_parts)
+
+        # Append real case judgments if available
+        if case_context:
+            context += "\n\n# 相关真实判例\n" + case_context
 
         # Build conversation history
         history_text = ""
@@ -125,9 +159,55 @@ class AnswerGenerator:
             question=question_with_context,
         )
 
+        # Stream tokens, detecting the suggestions delimiter in-flight
+        delimiter = SUGGESTIONS_DELIMITER
+        delimiter_found = False
+        buffer = ""          # sliding window for delimiter detection
+        post_delimiter = ""  # content after delimiter → suggestions
+
         for chunk in self._llm.stream(prompt_text):
-            if chunk.content:
-                yield chunk.content
+            if not chunk.content:
+                continue
+
+            if delimiter_found:
+                post_delimiter += chunk.content
+                continue
+
+            buffer += chunk.content
+            didx = buffer.find(delimiter)
+            if didx >= 0:
+                delimiter_found = True
+                before = buffer[:didx]
+                if before:
+                    yield before
+                post_delimiter = buffer[didx + len(delimiter):]
+                buffer = ""
+            else:
+                # Yield the safe prefix — keep trailing chars that could
+                # be the start of a partial delimiter match.
+                safe_cut = max(0, len(buffer) - len(delimiter) + 1)
+                if safe_cut > 0:
+                    yield buffer[:safe_cut]
+                    buffer = buffer[safe_cut:]
+
+        # Flush remaining buffer if delimiter was never emitted
+        if not delimiter_found and buffer:
+            yield buffer
+
+        self.suggestions = self._parse_suggestions(post_delimiter)
+
+    @staticmethod
+    def _parse_suggestions(text: str) -> list[str]:
+        """Parse suggestion lines from post-delimiter text."""
+        lines = []
+        for line in text.strip().split("\n"):
+            line = line.strip()
+            # Strip common numbering patterns
+            import re
+            line = re.sub(r'^[\d\.\s、\-\*]+', '', line).strip()
+            if line and len(line) <= 30:
+                lines.append(line)
+        return lines[:3]
 
     def assess_relevance(
         self,

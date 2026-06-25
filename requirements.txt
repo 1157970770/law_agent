@@ -32,3 +32,5 @@ uvicorn>=0.30
 # UI
 streamlit>=1.40
 
+# Case Database
+datasets>=3.0

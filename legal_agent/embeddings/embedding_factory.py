@@ -29,8 +29,26 @@ class LocalChineseEmbeddings(Embeddings):
         return embeddings.tolist()
 
     def embed_query(self, text: str) -> list[float]:
+        # L3 cache: check Redis for pre-computed embedding
+        try:
+            from legal_agent.cache.redis_cache import cache
+            cached = cache.get_embedding(text)
+            if cached is not None:
+                return cached
+        except Exception:
+            pass
+
         embedding = self._model.encode(text, show_progress_bar=False)
-        return embedding.tolist()
+        result = embedding.tolist()
+
+        # L3 cache: store embedding
+        try:
+            from legal_agent.cache.redis_cache import cache
+            cache.set_embedding(text, result)
+        except Exception:
+            pass
+
+        return result
 
 
 def create_embeddings(mode: str = "local", model_name: str = "") -> Embeddings:

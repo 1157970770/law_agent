@@ -66,33 +66,45 @@ def load_components():
         model_name=settings.embedding_model_name,
     )
 
-    # Chroma
+    # Chroma — try unified collection first, fall back to legacy
     chroma_dir = str(resolve_path(settings.chroma_persist_dir))
     print(f"  [2/5] 加载向量库: {chroma_dir}")
     manager = VectorStoreManager(embeddings, chroma_dir)
 
-    if not manager.exists():
+    # Collection name: prefer law_all (new), fall back to criminal_law (legacy)
+    collection_all = getattr(settings, "kb_collection_all", "law_all")
+    if manager.exists(collection_all):
+        collection_name = collection_all
+    elif manager.exists("criminal_law"):
+        collection_name = "criminal_law"
+        print(f"  (使用旧版 collection: criminal_law)")
+    else:
         print("\n错误: 向量库不存在。请先运行 ingest 脚本：")
         print("  python scripts/ingest.py")
         sys.exit(1)
 
-    chroma_store = manager.load()
+    chroma_store = manager.load(collection_name)
 
-    # BM25 (rebuild from Chroma docs — in production, serialize separately)
-    print("  [3/5] 构建 BM25 索引...")
+    # BM25 — load from file if available, otherwise rebuild from Chroma
+    print("  [3/5] 加载 BM25 索引...")
+    bm25_path = str(resolve_path("data/bm25_index.pkl"))
     bm25 = BM25Index()
-    # Retrieve all documents from Chroma to rebuild BM25
-    all_docs = chroma_store.get()  # dict with keys: ids, documents, metadatas
-    from langchain_core.documents import Document
-    bm25_docs = []
-    for i, text in enumerate(all_docs.get("documents", [])):
-        meta = all_docs.get("metadatas", [])[i] if all_docs.get("metadatas") else {}
-        bm25_docs.append(Document(page_content=text, metadata=meta or {}))
-    if bm25_docs:
-        bm25.build(bm25_docs)
+    if Path(bm25_path).exists():
+        bm25 = BM25Index.load(bm25_path)
+        print(f"    已加载: {bm25_path}")
     else:
-        print("\n错误: Chroma 集合为空。请重新运行 ingest 脚本。")
-        sys.exit(1)
+        # Rebuild from Chroma docs (legacy fallback)
+        all_docs_data = chroma_store.get()
+        from langchain_core.documents import Document
+        bm25_docs = []
+        for i, text in enumerate(all_docs_data.get("documents", [])):
+            meta = all_docs_data.get("metadatas", [])[i] if all_docs_data.get("metadatas") else {}
+            bm25_docs.append(Document(page_content=text, metadata=meta or {}))
+        if bm25_docs:
+            bm25.build(bm25_docs)
+        else:
+            print("\n错误: 向量库为空。请重新运行 ingest 脚本。")
+            sys.exit(1)
 
     # LLM
     print(f"  [4/5] 初始化 LLM: {settings.llm_mode}/{settings.llm_model_name}")

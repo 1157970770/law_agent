@@ -124,6 +124,8 @@ def split_documents_by_article(
     pages: list[dict],
     chunk_size: int = 2048,
     chunk_overlap: int = 64,
+    law_name: str = "",
+    law_category: str = "刑事",
 ) -> list[Document]:
     """Main entry point: split PDF pages into article-level Documents.
 
@@ -134,6 +136,8 @@ def split_documents_by_article(
         pages: List of {"page": int, "text": str} from PDF loader.
         chunk_size: Max chars per chunk (for long articles).
         chunk_overlap: Overlap between sub-chunks of a long article.
+        law_name: Name of the law (e.g. "中华人民共和国刑法").
+        law_category: Category (刑事/民事/行政/经济/商法/宪法/其他).
 
     Returns:
         List of Document objects with enriched metadata.
@@ -205,15 +209,20 @@ def split_documents_by_article(
                     best_sec = sec
                 break
 
-        # Extract crime name from first sentence (分则 articles)
+        # Extract crime name from first sentence (only for criminal law / 分则)
         crime_name = ""
-        if "分则" in best_part:
+        if law_category == "刑事" and "分则" in best_part:
             sentences = art_content.split("。")
             if sentences and len(sentences[0]) < 60:
                 crime_name = sentences[0].split("，")[0].strip()
 
+        # Derive source filename from law_name
+        source = f"{law_name}.pdf" if law_name else "刑法.pdf"
+
         base_meta = {
-            "source": "刑法.pdf",
+            "source": source,
+            "law_name": law_name or "中华人民共和国刑法",
+            "law_category": law_category,
             "page": page,
             "part": best_part,
             "chapter": best_chap,

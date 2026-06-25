@@ -7,6 +7,7 @@ Combines complementary retrieval signals:
 
 import logging
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from langchain_core.documents import Document
 from langchain.embeddings.base import Embeddings
 
@@ -38,6 +39,7 @@ class HybridRetriever:
         top_n: int = 20,
         dense_k: int | None = None,
         sparse_k: int | None = None,
+        categories: list[str] | None = None,
     ) -> list[Document]:
         """Retrieve documents using both dense and sparse paths.
 
@@ -46,6 +48,9 @@ class HybridRetriever:
             top_n: Number of documents to return after fusion.
             dense_k: Documents to fetch from Chroma (defaults to top_n).
             sparse_k: Documents to fetch from BM25 (defaults to top_n).
+            categories: Optional law categories to filter by
+                (Chroma metadata filter + BM25 post-filter).
+                None = no filter, search all categories.
 
         Returns:
             Deduplicated, RRF-fused list of Documents.
@@ -53,11 +58,24 @@ class HybridRetriever:
         dk = dense_k or top_n
         sk = sparse_k or top_n
 
-        # ── Dense retrieval (Chroma) — returns list[Document] ──
-        dense_docs = self._chroma.similarity_search(query, k=dk)
+        # ── Dense retrieval (Chroma) — category-aware ──
+        if categories:
+            filter_cond = {"law_category": {"$in": categories}}
+            dense_docs = self._chroma.similarity_search(
+                query, k=dk, filter=filter_cond,
+            )
+        else:
+            dense_docs = self._chroma.similarity_search(query, k=dk)
 
-        # ── Sparse retrieval (BM25) — returns list[(Document, score)] ──
-        sparse_docs = self._bm25.search(query, k=sk)
+        # ── Sparse retrieval (BM25) — category post-filter ──
+        sparse_raw = self._bm25.search(query, k=sk)
+        if categories:
+            sparse_docs = [
+                (doc, score) for doc, score in sparse_raw
+                if doc.metadata.get("law_category") in categories
+            ]
+        else:
+            sparse_docs = [(d, s) for d, s in sparse_raw]
 
         # ── Wrap as rank lists for RRF (rank determined by order) ──
         dense_ranked = [(d, 0.0) for d in dense_docs]
@@ -79,15 +97,19 @@ class HybridRetriever:
         self,
         queries: list[str],
         top_n: int = 20,
+        categories: list[str] | None = None,
     ) -> list[Document]:
         """Retrieve for multiple query variants and merge results.
 
-        Each query variant independently triggers hybrid retrieval.
-        Results are merged via RRF across all queries.
+        Query variants run in parallel via ThreadPoolExecutor —
+        Chroma and BM25 are I/O-bound (embedding encode + index lookup)
+        so threading improves throughput significantly over the
+        sequential approach when there are 3+ query variants.
 
         Args:
             queries: List of optimized query strings.
             top_n: Final document count after merging.
+            categories: Optional law categories to filter by.
 
         Returns:
             Merged, deduplicated list of Documents.
@@ -95,11 +117,58 @@ class HybridRetriever:
         all_dense = []
         all_sparse = []
 
-        for q in queries:
-            dense_docs = self._chroma.similarity_search(q, k=top_n)
-            sparse = self._bm25.search(q, k=top_n)
-            all_dense.extend((d, 0.0) for d in dense_docs)
-            all_sparse.extend((d, 0.0) for d, _ in sparse)
+        def _fetch_one(q: str) -> tuple[list, list]:
+            """Fetch dense + sparse results for a single query variant.
+
+            Checks L2 Redis cache first; on hit skips both Chroma and BM25.
+            """
+            # L2 cache check
+            try:
+                from legal_agent.cache.redis_cache import cache
+                dense_cached = cache.get_subq_dense(q)
+                sparse_cached = cache.get_subq_sparse(q)
+                if dense_cached is not None and sparse_cached is not None:
+                    return dense_cached, sparse_cached
+            except Exception:
+                pass
+
+            # Cache miss — run actual search with category filter
+            if categories:
+                filter_cond = {"law_category": {"$in": categories}}
+                dense = self._chroma.similarity_search(
+                    q, k=top_n, filter=filter_cond,
+                )
+            else:
+                dense = self._chroma.similarity_search(q, k=top_n)
+            sparse_raw = self._bm25.search(q, k=top_n)
+            if categories:
+                sparse = [
+                    (doc, score) for doc, score in sparse_raw
+                    if doc.metadata.get("law_category") in categories
+                ]
+            else:
+                sparse = [(d, s) for d, s in sparse_raw]
+
+            # L2 cache write
+            try:
+                from legal_agent.cache.redis_cache import cache
+                cache.set_subq_dense(q, dense)
+                cache.set_subq_sparse(q, sparse)
+            except Exception:
+                pass
+
+            return dense, sparse
+
+        with ThreadPoolExecutor(max_workers=min(len(queries), 4)) as pool:
+            futures = {pool.submit(_fetch_one, q): q for q in queries}
+            for fut in as_completed(futures):
+                try:
+                    dense_docs, sparse_docs = fut.result()
+                except Exception:
+                    logger.exception("Hybrid retrieval failed for query variant")
+                    continue
+                all_dense.extend((d, 0.0) for d in dense_docs)
+                all_sparse.extend((d, 0.0) for d, _ in sparse_docs)
 
         fused = self._rrf_fusion(all_dense, all_sparse)
         return self._deduplicate_top_n(fused, top_n)
