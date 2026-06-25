@@ -1,9 +1,20 @@
-"""LangGraph StateGraph for Agentic RAG with conversation memory.
+"""LangGraph StateGraph for Agentic RAG pipeline.
 
-Flow:
-  optimize_query → hybrid_retrieve → rerank → generate_answer → finalize
+Pipeline:
+  input_guard → classify_question
+    ├─ "simple" → optimize → hybrid → rerank → (ready for streaming)
+    └─ "complex" → optimize → hybrid → rerank → accumulate
+                  → assess_relevance
+                    ├─ sufficient → (ready for streaming)
+                    └─ insufficient → refine → (loop back to hybrid)
 
-Uses MemorySaver for persistent conversation state across turns.
+After the graph completes, app.py handles:
+  - generate_answer (streaming)
+  - self_reflect (post-generation check)
+  - output_guard (disclaimers, citation checks)
+
+This split keeps the graph focused on routing + retrieval while
+preserving the streaming answer experience.
 """
 
 import logging
@@ -13,21 +24,118 @@ from langgraph.checkpoint.memory import MemorySaver
 logger = logging.getLogger(__name__)
 
 
-def build_agent_graph():
-    """Build the Agentic RAG LangGraph with conversation memory.
+# ═══════════════════════════════════════════════════════════════
+# Pipeline Graph — Routing + Retrieval + Agent Loop
+# ═══════════════════════════════════════════════════════════════
 
-    Returns (graph, memory): compiled graph and MemorySaver instance.
-    The caller must pass a thread_id in config for conversation continuity.
+def build_pipeline_graph():
+    """Build the routing + retrieval + agent-loop graph.
+
+    Does NOT include generate_answer or self_reflect — those are
+    handled by the caller (app.py) for streaming support.
+
+    State keys after completion:
+      - blocked: bool, block_reason: str (if input guard blocked)
+      - route: "simple" | "complex"
+      - reranked_docs: list[Document] (final docs for generation)
+      - accumulated_docs: list[Document] (complex path, cross-iteration)
+      - attempt: int (number of retrieval iterations used)
+      - assess_reason: str (relevance assessment result)
+      - guardrail_checks: list[str] (guard results)
+
+    Returns compiled graph (no checkpointer).
     """
     from legal_agent.agent.tools import (
+        classify_question,
         optimize_query,
         hybrid_retrieve,
         rerank,
-        generate_answer,
+        accumulate_docs,
+        assess_relevance,
+        refine_query,
+        input_guard,
+        route_after_assess,
     )
 
     workflow = StateGraph(dict)
 
+    # ── Nodes ──
+    workflow.add_node("input_guard", input_guard)
+    workflow.add_node("classify_question", classify_question)
+    workflow.add_node("optimize_query", optimize_query)
+    workflow.add_node("hybrid_retrieve", hybrid_retrieve)
+    workflow.add_node("rerank", rerank)
+    workflow.add_node("accumulate_docs", accumulate_docs)
+    workflow.add_node("assess_relevance", assess_relevance)
+    workflow.add_node("refine_query", refine_query)
+
+    # ── Entry ──
+    workflow.set_entry_point("input_guard")
+
+    # Blocked → END
+    workflow.add_conditional_edges(
+        "input_guard",
+        lambda s: "blocked" if s.get("blocked") else "classify",
+        {"blocked": END, "classify": "classify_question"},
+    )
+
+    # ── Route: simple → skip optimize (no decompose needed) ──
+    # Complex → full optimize for sub-queries and expansions
+    workflow.add_conditional_edges(
+        "classify_question",
+        lambda s: s.get("route", "simple"),
+        {
+            "simple": "hybrid_retrieve",   # skip optimize_query
+            "complex": "optimize_query",
+        },
+    )
+
+    # Complex: optimize → hybrid → rerank
+    workflow.add_edge("optimize_query", "hybrid_retrieve")
+    # Shared: hybrid → rerank
+    workflow.add_edge("hybrid_retrieve", "rerank")
+
+    # ── Branch after rerank ──
+    # Simple: → END (caller streams from reranked_docs)
+    # Complex: → accumulate → assess → (loop or END)
+    workflow.add_conditional_edges(
+        "rerank",
+        lambda s: "accumulate" if s.get("route") == "complex" else "done",
+        {"accumulate": "accumulate_docs", "done": END},
+    )
+
+    # ── Complex: accumulate → assess → (refine loop | END) ──
+    workflow.add_edge("accumulate_docs", "assess_relevance")
+    workflow.add_conditional_edges(
+        "assess_relevance",
+        route_after_assess,
+        {
+            "refine_query": "refine_query",
+            "generate_answer": END,     # sufficient → caller generates
+            "force_generate": END,       # max iterations → caller generates
+        },
+    )
+    workflow.add_edge("refine_query", "hybrid_retrieve")  # loop back
+
+    graph = workflow.compile()
+    logger.info("Pipeline graph compiled: router + retrieval + agent loop")
+    return graph
+
+
+# ═══════════════════════════════════════════════════════════════
+# Legacy Graphs — kept for CLI compatibility
+# ═══════════════════════════════════════════════════════════════
+
+def build_agent_graph():
+    """Original Agentic RAG graph with answer generation (for CLI tools).
+
+    Returns (graph, memory).
+    """
+    from legal_agent.agent.tools import (
+        optimize_query, hybrid_retrieve, rerank, generate_answer,
+    )
+
+    workflow = StateGraph(dict)
     workflow.add_node("optimize_query", optimize_query)
     workflow.add_node("hybrid_retrieve", hybrid_retrieve)
     workflow.add_node("rerank", rerank)
@@ -45,21 +153,15 @@ def build_agent_graph():
 
 
 def build_retrieval_graph():
-    """Build a retrieval-only graph (no answer generation).
+    """Retrieval-only graph (for backward compatibility).
 
-    Used by streaming UI to get reranked docs, then stream LLM output
-    directly without going through the graph's generate_answer node.
-
-    Returns graph: compiled StateGraph (no checkpointer).
+    Returns compiled graph (no checkpointer).
     """
     from legal_agent.agent.tools import (
-        optimize_query,
-        hybrid_retrieve,
-        rerank,
+        optimize_query, hybrid_retrieve, rerank,
     )
 
     workflow = StateGraph(dict)
-
     workflow.add_node("optimize_query", optimize_query)
     workflow.add_node("hybrid_retrieve", hybrid_retrieve)
     workflow.add_node("rerank", rerank)
@@ -69,6 +171,5 @@ def build_retrieval_graph():
     workflow.add_edge("hybrid_retrieve", "rerank")
     workflow.add_edge("rerank", END)
 
-    # No checkpointer needed — retrieval is stateless, chat_history managed in app
     graph = workflow.compile()
     return graph

@@ -188,15 +188,69 @@ if "thread_id" not in st.session_state:
     st.session_state.thread_id = uuid.uuid4().hex
 if "messages" not in st.session_state:
     st.session_state.messages = []
-if "chat_titles" not in st.session_state:
-    st.session_state.chat_titles = {"current": "新对话"}
+
+# conversations: {thread_id: {title, messages, created_at, updated_at}}
+if "conversations" not in st.session_state:
+    st.session_state.conversations = {}
+if "qa_cache" not in st.session_state:
+    st.session_state.qa_cache: dict[str, dict] = {}
+if "_msg_dirty" not in st.session_state:
+    st.session_state._msg_dirty = False
+
+# Ensure current conversation has an entry
+_cur = st.session_state.thread_id
+if _cur not in st.session_state.conversations:
+    st.session_state.conversations[_cur] = {
+        "title": "新对话",
+        "messages": [],
+        "created_at": time.time(),
+        "updated_at": time.time(),
+    }
+
+
+def _save_current():
+    """Sync session messages into the conversations dict (only if dirty)."""
+    if not st.session_state.get("_msg_dirty", True):
+        return
+    tid = st.session_state.thread_id
+    conv = st.session_state.conversations.get(tid, {})
+    conv["messages"] = list(st.session_state.messages)
+    conv["updated_at"] = time.time()
+    # Auto-title from first user message
+    if conv.get("title") == "新对话" and st.session_state.messages:
+        first = next((m["content"] for m in st.session_state.messages if m["role"] == "user"), None)
+        if first:
+            conv["title"] = first[:30] + ("..." if len(first) > 30 else "")
+    st.session_state.conversations[tid] = conv
+    st.session_state._msg_dirty = False
 
 
 def new_chat():
-    """Reset session for a fresh conversation."""
-    st.session_state.thread_id = uuid.uuid4().hex
+    """Save current and start a fresh conversation."""
+    _save_current()
+    tid = uuid.uuid4().hex
+    st.session_state.thread_id = tid
     st.session_state.messages = []
+    st.session_state.conversations[tid] = {
+        "title": "新对话",
+        "messages": [],
+        "created_at": time.time(),
+        "updated_at": time.time(),
+    }
     st.session_state.pop("pending_question", None)
+    st.session_state.qa_cache.clear()
+
+
+def switch_chat(tid: str):
+    """Switch to an existing conversation."""
+    if tid == st.session_state.thread_id:
+        return
+    _save_current()
+    conv = st.session_state.conversations.get(tid, {})
+    st.session_state.thread_id = tid
+    st.session_state.messages = list(conv.get("messages", []))
+    st.session_state.pop("pending_question", None)
+    st.session_state.qa_cache.clear()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -204,8 +258,13 @@ def new_chat():
 # ═══════════════════════════════════════════════════════════════
 
 @st.cache_resource(show_spinner=False)
-def load_agent():
-    """One-time init: returns (graph, memory, retrieval_graph, llm)."""
+def load_heavy_models():
+    """One-time init for heavy models (cached across runs).
+
+    Caches embedding model, Chroma store, and BM25 index — these are
+    large, expensive to reload, and don't have stale network clients.
+    Returns (store, bm25).
+    """
     with st.spinner("Embedding..."):
         embeddings = create_embeddings(mode=settings.embedding_mode)
 
@@ -222,84 +281,68 @@ def load_agent():
         bm25._corpus = data["corpus"]
         bm25._bm25 = BM25Okapi(bm25._corpus)
 
-    with st.spinner("LLM..."):
-        llm = ChatDeepSeek(
-            model=settings.llm_model_name,
-            temperature=settings.llm_temperature,
-            max_tokens=settings.llm_max_tokens,
-        )
-
-    with st.spinner("Graph..."):
-        from legal_agent.agent.tools import init_tools
-        from legal_agent.agent.graph import build_agent_graph, build_retrieval_graph
-        init_tools(llm, store, bm25)
-        graph, memory = build_agent_graph()
-        retrieval_graph = build_retrieval_graph()
-
-    return graph, memory, retrieval_graph, llm
+    return store, bm25
 
 
-graph, memory, retrieval_graph, llm = load_agent()
+def create_llm():
+    """Create a fresh LLM client (NOT cached — avoids httpx client closure).
+
+    ChatDeepSeek's internal httpx client gets stale across Streamlit
+    reruns when cached.  Always creates a new instance so connections
+    are fresh.
+    """
+    return ChatDeepSeek(
+        model=settings.llm_model_name,
+        temperature=settings.llm_temperature,
+        max_tokens=settings.llm_max_tokens,
+    )
+
+
+def build_graphs(llm, store, bm25):
+    """Build LangGraph instances (NOT cached — reuses cached models).
+
+    Must be called fresh each time because it receives the perishable `llm`.
+    """
+    from legal_agent.agent.tools import init_tools
+    from legal_agent.agent.graph import build_pipeline_graph, build_agent_graph, build_retrieval_graph
+    init_tools(llm, store, bm25)
+    pipeline_graph = build_pipeline_graph()
+    graph, memory = build_agent_graph()
+    retrieval_graph = build_retrieval_graph()
+    return pipeline_graph, graph, memory, retrieval_graph
+
+
+store, bm25 = load_heavy_models()
+llm = create_llm()
+pipeline_graph, graph, memory, retrieval_graph = build_graphs(llm, store, bm25)
 
 # ═══════════════════════════════════════════════════════════════
 # Helpers
 # ═══════════════════════════════════════════════════════════════
 
-_SUGGESTION_PROMPT = """根据以下刑法问题和回答，生成3个用户可能追问的简短问题（每个不超过20字）。
-
-## 用户问题
-{question}
-
-## 回答摘要
-{answer_summary}
-
-请直接输出3个问题，每行一个，不要编号，不要其他文字。"""
-
-
-@st.cache_data(show_spinner=False, ttl=300)
-def _generate_suggestions_cached(question: str, answer_summary: str) -> list[str]:
-    """Generate follow-up question suggestions via LLM (cached for 5 min)."""
+def generate_suggestions(question: str = "") -> list[str]:
+    """Get suggestions: inline (from streaming) or keyword fallback."""
+    # Try inline suggestions first (populated by generate_stream)
     try:
-        prompt = _SUGGESTION_PROMPT.format(
-            question=question[:500],
-            answer_summary=answer_summary[:500],
-        )
-        response = llm.invoke(prompt)
-        lines = [l.strip() for l in response.content.strip().split("\n") if l.strip()]
-        # Filter out numbered prefixes and empty lines
-        cleaned = []
-        for line in lines:
-            line = re.sub(r'^[\d\.\s、]+', '', line).strip()
-            if line and len(line) <= 30:
-                cleaned.append(line)
-        return cleaned[:3]
-    except Exception:
-        return []
-
-
-def generate_suggestions(question: str, answer: str) -> list[str]:
-    """Returns up to 3 follow-up question suggestions, with fallback."""
-    if not answer or len(answer) < 20:
-        return []
-    try:
-        result = _generate_suggestions_cached(question, answer[:400])
-        if result:
-            return result
+        inline = _answer_generator.suggestions
+        if inline:
+            return inline
     except Exception:
         pass
-    # Fallback: common follow-up patterns based on keywords
-    fallbacks = []
+
+    # Fast keyword-based fallback (no LLM call)
+    if not question:
+        return []
     if "正当防卫" in question:
-        fallbacks = ["防卫过当如何认定？", "特殊防卫权是什么？", "正当防卫的限度条件？"]
-    elif "盗窃" in question or "抢劫" in question:
-        fallbacks = ["盗窃罪的量刑标准？", "累犯如何认定？", "自首对量刑的影响？"]
+        return ["防卫过当如何认定？", "特殊防卫权是什么？", "正当防卫的限度条件？"]
+    elif "盗窃" in question or "抢劫" in question or "偷" in question:
+        return ["盗窃罪的量刑标准？", "累犯如何认定？", "自首对量刑的影响？"]
     elif "诈骗" in question:
-        fallbacks = ["诈骗罪的立案标准？", "合同诈骗与诈骗罪的区别？", "电信诈骗如何量刑？"]
+        return ["诈骗罪的立案标准？", "合同诈骗与诈骗罪的区别？", "电信诈骗如何量刑？"]
     elif "故意伤害" in question:
-        fallbacks = ["故意伤害罪的量刑？", "轻伤与重伤的界定？", "正当防卫与故意伤害的界限？"]
+        return ["故意伤害罪的量刑？", "轻伤与重伤的界定？", "正当防卫与故意伤害的界限？"]
     else:
-        fallbacks = ["相关法条有哪些？", "量刑标准是什么？", "有没有司法解释？"]
-    return fallbacks
+        return ["相关法条有哪些？", "量刑标准是什么？", "有没有司法解释？"]
 
 
 def get_chat_history_for_graph(messages: list[dict]) -> list[dict]:
@@ -310,36 +353,28 @@ def get_chat_history_for_graph(messages: list[dict]) -> list[dict]:
 def render_copy_button(text: str, key: str):
     """Render a copy-to-clipboard button using a Streamlit component iframe."""
     escaped = html.escape(text)
-    components.html(f"""
-    <html>
-    <head><style>
-        .cb-btn {{
-            background: #242b36; border: 1px solid #2a3240; color: #8b8579;
-            border-radius: 4px; padding: 2px 10px; font-size: 12px;
-            cursor: pointer; transition: all 0.2s;
-        }}
-        .cb-btn:hover {{ border-color: #c43a31; color: #e3d9c8; }}
-    </style></head>
-    <body style="margin:0;padding:0;">
-    <button class="cb-btn" onclick="
-        var txt = document.getElementById('txt').value;
-        if (navigator.clipboard && navigator.clipboard.writeText) {{
-            navigator.clipboard.writeText(txt).then(function() {{
-                this.textContent = '✓ 已复制';
-            }}.bind(document.getElementById('btn')));
-        }} else {{
-            var ta = document.createElement('textarea');
-            ta.value = txt; ta.style.position = 'fixed'; ta.style.left = '-9999px';
-            document.body.appendChild(ta);
-            ta.select(); document.execCommand('copy'); document.body.removeChild(ta);
-            document.getElementById('btn').textContent = '✓ 已复制';
-        }}
-        setTimeout(function(){{ document.getElementById('btn').textContent = '📋 复制'; }}, 2000);
-    " id="btn">📋 复制</button>
-    <textarea id="txt" style="display:none;">{escaped}</textarea>
-    </body>
-    </html>
-    """, height=32)
+    _html = (
+        '<html><head><style>'
+        '.cb-btn{background:#242b36;border:1px solid #2a3240;color:#8b8579;'
+        'border-radius:4px;padding:2px 10px;font-size:12px;cursor:pointer;transition:all .2s}'
+        '.cb-btn:hover{border-color:#c43a31;color:#e3d9c8}'
+        '</style></head><body style="margin:0;padding:0">'
+        '<button class="cb-btn" onclick="'
+        "var t=document.getElementById('t').value;"
+        'if(navigator.clipboard&&navigator.clipboard.writeText){'
+        "navigator.clipboard.writeText(t).then(function(){"
+        "this.textContent='已复制'"
+        "}.bind(document.getElementById('b')))}else{"
+        "var a=document.createElement('textarea');"
+        "a.value=t;a.style.position='fixed';a.style.left='-9999px';"
+        "document.body.appendChild(a);a.select();document.execCommand('copy');"
+        "document.body.removeChild(a);document.getElementById('b').textContent='已复制'}"
+        "setTimeout(function(){document.getElementById('b').textContent='复制'},2000)"
+        '" id="b">复制</button>'
+        '<textarea id="t" style="display:none">' + escaped + '</textarea>'
+        '</body></html>'
+    )
+    components.html(_html, height=32)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -357,16 +392,54 @@ with st.sidebar:
 
     st.divider()
 
-    # Search
+    # ── Conversation list ──
+    st.caption("📋 历史会话")
+    # Sort by updated_at descending
+    sorted_convs = sorted(
+        st.session_state.conversations.items(),
+        key=lambda x: x[1].get("updated_at", 0),
+        reverse=True,
+    )
+
+    current_tid = st.session_state.thread_id
+    for tid, conv in sorted_convs:
+        title = conv.get("title", "新对话")
+        msg_count = len(conv.get("messages", []))
+        label = f"{'● ' if tid == current_tid else '  '}{title} ({msg_count // 2}轮)"
+
+        if tid == current_tid:
+            # Current conversation — show as highlighted text
+            st.markdown(f"**{title}** · {msg_count // 2}轮")
+        else:
+            # Clickable to switch
+            if st.button(label, key=f"conv_{tid}", use_container_width=True):
+                switch_chat(tid)
+                st.rerun()
+
+        # Delete button (don't delete the only conversation)
+        if len(st.session_state.conversations) > 1:
+            col1, col2 = st.columns([10, 1])
+            with col2:
+                if st.button("🗑", key=f"del_{tid}", help=f"删除「{title}」"):
+                    del st.session_state.conversations[tid]
+                    if tid == current_tid:
+                        # Switch to the most recent remaining conversation
+                        remaining = [t for t in st.session_state.conversations if t != tid]
+                        if remaining:
+                            switch_chat(remaining[0])
+                    st.rerun()
+
+    st.divider()
+
+    # Search within current conversation
     search_query = st.text_input(
-        "🔍 搜索对话",
-        placeholder="输入关键词搜索历史...",
+        "🔍 搜索当前对话",
+        placeholder="输入关键词...",
         key="search_input",
     )
 
     st.divider()
-    st.caption(f"会话 ID: {st.session_state.thread_id[:8]}...")
-    st.caption(f"消息数: {len(st.session_state.messages)}")
+    st.caption(f"共 {len(st.session_state.conversations)} 个会话")
 
 # ═══════════════════════════════════════════════════════════════
 # Header
@@ -435,7 +508,12 @@ for i, msg in enumerate(st.session_state.messages):
                 with st.expander(f"📚 参考来源 · {len(msg['sources'])} 条", expanded=False):
                     for s in msg["sources"]:
                         score = s.get("rerank_score", 0)
-                        st.caption(f"**第 {s.get('page','?')} 页** · 相关性 {score:.2f}")
+                        art = s.get("article_no", "")
+                        crime = s.get("crime_name", "")
+                        label = f"**{art}**" if art else f"**第 {s.get('page','?')} 页**"
+                        if crime:
+                            label += f" · {crime}"
+                        st.caption(f"{label} · 相关性 {score:.2f}")
                         st.caption(s.get("snippet", "")[:200])
                         st.divider()
 
@@ -446,7 +524,6 @@ for i, msg in enumerate(st.session_state.messages):
                 if "suggestions" not in msg:
                     msg["suggestions"] = generate_suggestions(
                         question=st.session_state.messages[real_idx - 1]["content"] if real_idx > 0 else "",
-                        answer=msg["content"],
                     )
 
                 suggestions = msg.get("suggestions", [])
@@ -471,14 +548,18 @@ from legal_agent.agent.tools import _answer_generator
 def build_sources_from_docs(documents: list) -> list[dict]:
     """Build sources list from reranked documents."""
     sources = []
-    seen_pages = set()
+    seen_articles = set()
     for doc in documents:
+        art = doc.metadata.get("article_no", "")
         page = doc.metadata.get("page", "?")
-        if page not in seen_pages:
-            seen_pages.add(page)
+        key = art or page
+        if key not in seen_articles:
+            seen_articles.add(key)
             sources.append({
                 "source": doc.metadata.get("source", "刑法"),
                 "page": page,
+                "article_no": art,
+                "crime_name": doc.metadata.get("crime_name", ""),
                 "snippet": doc.page_content[:200],
                 "rerank_score": doc.metadata.get("rerank_score"),
             })
@@ -492,7 +573,9 @@ if not question:
 
 if question:
     # Add user message
+    st.session_state._msg_dirty = True
     st.session_state.messages.append({"role": "user", "content": question})
+    _save_current()
 
     with st.chat_message("user", avatar=USER_SVG):
         st.markdown(question)
@@ -504,22 +587,126 @@ if question:
             # Build chat_history from previous messages (exclude current user msg)
             chat_history = get_chat_history_for_graph(st.session_state.messages[:-1])
 
-            # ── Step 1: Retrieval + Reranking ──
-            with st.spinner("检索中..."):
-                retrieval_state = retrieval_graph.invoke({
-                    "query": question,
-                    "chat_history": chat_history,
-                })
-                reranked_docs = retrieval_state.get("reranked_docs", [])
+            # ── Cache check (L0 → L1 cascade) ──
+            cache_key = question.strip()
+            cache_entry = None
+            cache_source = None  # "l0" | "l1" | None
+            CACHE_TTL = 300  # 5 minutes
 
-            # ── Step 2: Stream LLM answer ──
-            token_stream = _answer_generator.generate_stream(
-                question, reranked_docs, chat_history=chat_history,
-            )
-            full_answer = st.write_stream(token_stream)
+            # L0: in-memory session cache (~0ms)
+            cache_entry = st.session_state.qa_cache.get(cache_key)
 
-            # ── Step 3: Build sources ──
-            sources = build_sources_from_docs(reranked_docs)
+            # L1: Redis persistent cache (~1ms)
+            if not cache_entry:
+                try:
+                    from legal_agent.cache.redis_cache import cache
+                    cached = cache.get_full(question)
+                    if cached and (time.time() - cached.get("ts", 0) < CACHE_TTL):
+                        cache_entry = cached
+                        cache_source = "l1"
+                        # Promote to L0
+                        st.session_state.qa_cache[cache_key] = cached
+                except Exception:
+                    pass
+
+            if cache_entry and cache_source is None:
+                cache_source = "l0"
+
+            if cache_entry and (time.time() - cache_entry.get("ts", 0) < CACHE_TTL):
+                # Cache hit — replay saved result
+                full_answer = cache_entry["answer"]
+                sources = cache_entry["sources"]
+                suggestions = cache_entry.get("suggestions", [])
+                st.markdown(full_answer)
+                elapsed = 0
+                label = {"l0": "⚡ 缓存命中 (L0)", "l1": "💾 缓存命中 (Redis)"}.get(cache_source, "⚡ 缓存命中")
+                st.caption(label)
+            else:
+                # ── Step 1: Pipeline (route + retrieve + agent loop) ──
+                pipeline_state = {"query": question, "chat_history": chat_history}
+
+                with st.spinner("分析中..."):
+                    pipeline_state = pipeline_graph.invoke(pipeline_state)
+
+                # Check if blocked by input guard
+                if pipeline_state.get("blocked"):
+                    full_answer = pipeline_state["answer"]
+                    sources = []
+                    suggestions = []
+                    st.markdown(full_answer)
+                    st.caption(f"🚫 {pipeline_state.get('block_reason', '')}")
+                    elapsed = time.time() - t0
+                else:
+                    # Route label
+                    route = pipeline_state.get("route", "simple")
+                    route_method = pipeline_state.get("route_method", "")
+                    route_label = "🔍 深度分析" if route == "complex" else "📖 快速查询"
+                    if route_method:
+                        route_label += f" · {route_method}"
+
+                    # Agent loop stats (complex path only)
+                    if route == "complex":
+                        attempt = pipeline_state.get("attempt", 0)
+                        assess_reason = pipeline_state.get("assess_reason", "")
+                        agent_info = f"Agent 检索 {attempt} 轮"
+                        if assess_reason:
+                            agent_info += f" · {assess_reason[:60]}"
+                        st.caption(agent_info)
+
+                    # Get docs for generation
+                    docs = pipeline_state.get("accumulated_docs") or pipeline_state.get("reranked_docs", [])
+
+                    # ── Step 2: Stream LLM answer ──
+                    token_stream = _answer_generator.generate_stream(
+                        question, docs, chat_history=chat_history,
+                    )
+                    full_answer = st.write_stream(token_stream)
+
+                    # ── Step 3: Self-reflect (complex only, or if configured) ──
+                    if route == "complex" or settings.self_reflect_on_simple:
+                        from legal_agent.agent.tools import self_reflect
+                        reflect_state = {"query": question, "answer": full_answer,
+                                         "reranked_docs": docs, "accumulated_docs": docs}
+                        reflect_state = self_reflect(reflect_state)
+                        if not reflect_state.get("reflection_passed"):
+                            st.caption(f"⚠️ 自省校验: {reflect_state.get('reflection_feedback', '')[:80]}")
+
+                    # ── Step 4: Output guard (disclaimers, citation checks) ──
+                    from legal_agent.agent.tools import output_guard
+                    guard_state = output_guard({"query": question, "answer": full_answer,
+                                                "reranked_docs": docs, "blocked": False})
+                    full_answer = guard_state.get("answer", full_answer)
+                    guard_checks = guard_state.get("guardrail_checks", [])
+
+                    # Display answers with guard modifications applied
+                    if guard_checks:
+                        # Re-render if guard modified the answer
+                        pass  # full_answer already updated
+
+                    # Route label shown above answer
+                    st.caption(route_label)
+
+                    # ── Step 5: Build sources ──
+                    sources = build_sources_from_docs(docs)
+
+                # ── Cache the result (L0 + L1) ──
+                if not pipeline_state.get("blocked"):
+                    l0_entry = {
+                        "answer": full_answer,
+                        "sources": sources,
+                        "ts": time.time(),
+                    }
+                    # L0: in-memory (evict oldest if > 50)
+                    if len(st.session_state.qa_cache) >= 50:
+                        oldest = min(st.session_state.qa_cache.items(), key=lambda x: x[1].get("ts", 0))
+                        del st.session_state.qa_cache[oldest[0]]
+                    st.session_state.qa_cache[cache_key] = l0_entry
+                    # L1: Redis (suggestions will be backfilled below)
+                    try:
+                        from legal_agent.cache.redis_cache import cache
+                        cache.set_full(question, full_answer, sources, [])
+                    except Exception:
+                        pass
 
             elapsed = time.time() - t0
 
@@ -545,14 +732,31 @@ if question:
                     cols = st.columns(min(len(sources), 2))
                     for j, s in enumerate(sources):
                         with cols[j % 2]:
+                            art = s.get("article_no", "")
+                            crime = s.get("crime_name", "")
+                            label = art if art else f"第 {s.get('page', '?')} 页"
+                            if crime:
+                                label += f" · {crime}"
                             st.metric(
-                                f"第 {s.get('page', '?')} 页",
+                                label,
                                 f"{s.get('rerank_score', 0):.2f}",
                             )
                             st.caption(s.get("snippet", "")[:200])
 
             # ── Suggested questions ──
-            suggestions = generate_suggestions(question, full_answer)
+            if not cache_entry:
+                # Fresh generation — get inline suggestions from streaming
+                suggestions = generate_suggestions(question)
+                # Store suggestions in L0 + L1 cache
+                if cache_key in st.session_state.qa_cache:
+                    st.session_state.qa_cache[cache_key]["suggestions"] = suggestions
+                try:
+                    from legal_agent.cache.redis_cache import cache
+                    # Re-write to Redis with suggestions included
+                    if not pipeline_state.get("blocked"):
+                        cache.set_full(question, full_answer, sources, suggestions)
+                except Exception:
+                    pass
             if suggestions:
                 st.caption("💡 可能感兴趣的问题：")
                 selected = st.pills(
@@ -580,7 +784,9 @@ if question:
             if fb_val is not None:
                 new_msg["feedback"] = fb_val
 
+            st.session_state._msg_dirty = True
             st.session_state.messages.append(new_msg)
+            _save_current()
 
             # If a suggestion was clicked, rerun to process it
             if st.session_state.get("pending_question"):

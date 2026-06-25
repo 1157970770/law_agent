@@ -16,7 +16,9 @@ class LocalChineseEmbeddings(Embeddings):
 
     def __init__(self, model_name: str = "shibing624/text2vec-base-chinese"):
         from sentence_transformers import SentenceTransformer
-        self._model = SentenceTransformer(model_name)
+        import os
+        os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+        self._model = SentenceTransformer(model_name, local_files_only=True)
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         embeddings = self._model.encode(
@@ -27,8 +29,26 @@ class LocalChineseEmbeddings(Embeddings):
         return embeddings.tolist()
 
     def embed_query(self, text: str) -> list[float]:
+        # L3 cache: check Redis for pre-computed embedding
+        try:
+            from legal_agent.cache.redis_cache import cache
+            cached = cache.get_embedding(text)
+            if cached is not None:
+                return cached
+        except Exception:
+            pass
+
         embedding = self._model.encode(text, show_progress_bar=False)
-        return embedding.tolist()
+        result = embedding.tolist()
+
+        # L3 cache: store embedding
+        try:
+            from legal_agent.cache.redis_cache import cache
+            cache.set_embedding(text, result)
+        except Exception:
+            pass
+
+        return result
 
 
 def create_embeddings(mode: str = "local", model_name: str = "") -> Embeddings:

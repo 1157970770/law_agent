@@ -113,22 +113,29 @@ class QueryOptimizer:
     def optimize(self, query: str) -> QueryPlan:
         """Full optimization pipeline: rewrite + expand + decompose.
 
+        expand() and decompose() run in parallel after rewrite()
+        since they share no dependency on each other.
+        This saves one LLM call's latency (~1-3s).
+
         Args:
             query: Raw user question.
 
         Returns:
             QueryPlan with rewritten, expanded, and sub-queries.
         """
+        from concurrent.futures import ThreadPoolExecutor
+
         plan = QueryPlan(original=query)
 
-        # Step 1: Rewrite
+        # Step 1: Rewrite (must complete before expand/decompose)
         plan.rewritten = self.rewrite(query)
-
-        # Step 2: Expand from the rewritten query
         base = plan.rewritten or query
-        plan.expansions = self.expand(base)
 
-        # Step 3: Decompose complex questions
-        plan.sub_queries = self.decompose(base)
+        # Step 2 + 3: Expand and decompose in parallel
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_expand = pool.submit(self.expand, base)
+            fut_decompose = pool.submit(self.decompose, base)
+            plan.expansions = fut_expand.result()
+            plan.sub_queries = fut_decompose.result()
 
         return plan

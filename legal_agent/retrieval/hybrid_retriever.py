@@ -7,6 +7,7 @@ Combines complementary retrieval signals:
 
 import logging
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from langchain_core.documents import Document
 from langchain.embeddings.base import Embeddings
 
@@ -82,8 +83,10 @@ class HybridRetriever:
     ) -> list[Document]:
         """Retrieve for multiple query variants and merge results.
 
-        Each query variant independently triggers hybrid retrieval.
-        Results are merged via RRF across all queries.
+        Query variants run in parallel via ThreadPoolExecutor —
+        Chroma and BM25 are I/O-bound (embedding encode + index lookup)
+        so threading improves throughput significantly over the
+        sequential approach when there are 3+ query variants.
 
         Args:
             queries: List of optimized query strings.
@@ -95,11 +98,45 @@ class HybridRetriever:
         all_dense = []
         all_sparse = []
 
-        for q in queries:
-            dense_docs = self._chroma.similarity_search(q, k=top_n)
+        def _fetch_one(q: str) -> tuple[list, list]:
+            """Fetch dense + sparse results for a single query variant.
+
+            Checks L2 Redis cache first; on hit skips both Chroma and BM25.
+            """
+            # L2 cache check
+            try:
+                from legal_agent.cache.redis_cache import cache
+                dense_cached = cache.get_subq_dense(q)
+                sparse_cached = cache.get_subq_sparse(q)
+                if dense_cached is not None and sparse_cached is not None:
+                    return dense_cached, sparse_cached
+            except Exception:
+                pass
+
+            # Cache miss — run actual search
+            dense = self._chroma.similarity_search(q, k=top_n)
             sparse = self._bm25.search(q, k=top_n)
-            all_dense.extend((d, 0.0) for d in dense_docs)
-            all_sparse.extend((d, 0.0) for d, _ in sparse)
+
+            # L2 cache write
+            try:
+                from legal_agent.cache.redis_cache import cache
+                cache.set_subq_dense(q, dense)
+                cache.set_subq_sparse(q, sparse)
+            except Exception:
+                pass
+
+            return dense, sparse
+
+        with ThreadPoolExecutor(max_workers=min(len(queries), 4)) as pool:
+            futures = {pool.submit(_fetch_one, q): q for q in queries}
+            for fut in as_completed(futures):
+                try:
+                    dense_docs, sparse_docs = fut.result()
+                except Exception:
+                    logger.exception("Hybrid retrieval failed for query variant")
+                    continue
+                all_dense.extend((d, 0.0) for d in dense_docs)
+                all_sparse.extend((d, 0.0) for d, _ in sparse_docs)
 
         fused = self._rrf_fusion(all_dense, all_sparse)
         return self._deduplicate_top_n(fused, top_n)
