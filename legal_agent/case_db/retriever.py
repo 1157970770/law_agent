@@ -49,15 +49,28 @@ class CaseRetriever:
     Queries the local SQLite database for cases matching the article
     numbers extracted from retrieved legal documents.
 
+    Optionally integrates with CaseSemanticMatcher for semantic
+    case fact search when a matcher is injected via set_semantic_matcher().
+
     Usage::
 
         retriever = CaseRetriever()
-        cases = retriever.retrieve_by_documents(reranked_docs, top_k=3)
+        retriever.set_semantic_matcher(semantic_matcher)
+        cases = retriever.retrieve_by_documents(reranked_docs, top_k=3, query="...")
         # cases is a list of dicts ready for prompt injection or UI rendering
     """
 
     def __init__(self) -> None:
         self._ensure_db()
+        self._semantic_matcher = None
+
+    def set_semantic_matcher(self, matcher) -> None:
+        """Inject a CaseSemanticMatcher for semantic case fact search.
+
+        Args:
+            matcher: CaseSemanticMatcher instance, or None to disable.
+        """
+        self._semantic_matcher = matcher
 
     @staticmethod
     def _ensure_db() -> None:
@@ -72,30 +85,66 @@ class CaseRetriever:
         self,
         documents: list[Document],
         top_k: int = 3,
+        categories: list[str] | None = None,
+        query: str = "",
     ) -> list[dict[str, Any]]:
         """Retrieve relevant cases based on document article numbers.
 
         Args:
             documents: Reranked/retrieved law article Documents.
             top_k: Max number of cases to return.
+            categories: Optional legal domain categories (e.g. ["刑事"])
+                        for filtering. Currently logged but not used for
+                        direct SQL filtering (case DB lacks category column).
+            query: Optional raw user query for semantic case matching (P0.1).
+                   When provided and a semantic matcher is configured, also
+                   searches case facts by similarity to the query text.
 
         Returns:
             List of case dicts (id, fact, accusation, relevant_articles,
             imprisonment_months, etc.)
         """
         article_numbers = self.parse_article_numbers(documents)
-        if not article_numbers:
-            logger.debug("No article numbers found in documents, skipping case retrieval")
-            return []
 
-        cases = search_by_articles(article_numbers, limit=top_k * 2)
+        # ── Article-based retrieval ──
+        article_cases: list[dict[str, Any]] = []
+        if article_numbers:
+            article_cases = search_by_articles(article_numbers, limit=top_k * 2)
 
-        # Deduplicate by fact similarity (simple prefix match)
-        cases = self._deduplicate(cases, top_k)
+            # Fallback: if no cases found by article numbers, try accusation keywords
+            if not article_cases:
+                accusations = self._extract_accusations(documents)
+                if accusations:
+                    for acc in accusations[:3]:
+                        article_cases = search_by_articles([], limit=top_k * 2, accusation=acc)
+                        if article_cases:
+                            logger.debug("Case retrieval fallback by accusation '%s': %d cases", acc, len(article_cases))
+                            break
+
+        # ── Semantic retrieval (P0.1) ──
+        semantic_cases: list[dict[str, Any]] = []
+        if query and self._semantic_matcher is not None:
+            try:
+                from legal_agent.config import settings
+                semantic_top_k = getattr(settings, "case_semantic_top_k", 5)
+                semantic_cases = self._semantic_matcher.search(query, top_k=semantic_top_k)
+            except Exception:
+                logger.warning("Semantic case search failed", exc_info=True)
+
+        # ── Merge and deduplicate ──
+        cases = self._merge_cases(article_cases, semantic_cases, top_k)
+
+        if not cases:
+            logger.info(
+                "No matching cases for articles %s (categories: %s, query: '%s'). "
+                "This is expected for defense/procedure articles (e.g. art. 20) "
+                "which are not charge articles in the case DB.",
+                article_numbers, categories, query[:60] if query else "",
+            )
 
         logger.debug(
-            "Case retrieval: %d articles → %d cases → %d unique",
-            len(article_numbers), len(cases), min(len(cases), top_k),
+            "Case retrieval: %d articles (%d article-cases + %d semantic-cases) → %d unique",
+            len(article_numbers), len(article_cases), len(semantic_cases), len(cases),
         )
         return cases[:top_k]
 
@@ -119,6 +168,23 @@ class CaseRetriever:
     def case_count() -> int:
         """Total cases in the database."""
         return get_case_count()
+
+    # ── Accusation extraction for fallback ──────────────
+
+    @staticmethod
+    def _extract_accusations(documents: list[Document]) -> list[str]:
+        """Extract crime/accusation names from document metadata for fallback search.
+
+        Looks for 'crime_name' field in doc.metadata. Returns unique names.
+        """
+        seen: set[str] = set()
+        names: list[str] = []
+        for doc in documents:
+            name = (doc.metadata.get("crime_name") or "").strip()
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+        return names
 
     # ── Article number parsing ──────────────────────────
 
@@ -242,3 +308,51 @@ class CaseRetriever:
                 if len(unique) >= top_k:
                     break
         return unique
+
+    @staticmethod
+    def _merge_cases(
+        article_cases: list[dict[str, Any]],
+        semantic_cases: list[dict[str, Any]],
+        top_k: int,
+    ) -> list[dict[str, Any]]:
+        """Merge article-based and semantic-based case results.
+
+        Strategy: interleave — start with article cases (most relevant
+        to retrieved law), then fill remaining slots with semantic cases.
+        Deduplicate by case id.
+
+        Args:
+            article_cases: Cases from article-number matching.
+            semantic_cases: Cases from semantic fact matching.
+            top_k: Max total cases to return.
+
+        Returns:
+            Merged, deduplicated list of case dicts.
+        """
+        if not article_cases and not semantic_cases:
+            return []
+
+        seen_ids: set[int] = set()
+        merged: list[dict[str, Any]] = []
+
+        # First pass: all article cases (they are already deduplicated)
+        for case in article_cases:
+            cid = case.get("id", 0)
+            if cid and cid not in seen_ids:
+                seen_ids.add(cid)
+                merged.append(case)
+
+        # Second pass: semantic cases to fill remaining slots
+        for case in semantic_cases:
+            if len(merged) >= top_k:
+                break
+            cid = case.get("id", 0)
+            if cid and cid not in seen_ids:
+                seen_ids.add(cid)
+                merged.append(case)
+
+        # If under top_k, dedup prefix-check the final list
+        if len(merged) > top_k:
+            merged = CaseRetriever._deduplicate(merged, top_k)
+
+        return merged

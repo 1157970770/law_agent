@@ -26,13 +26,13 @@ class Settings(BaseSettings):
 
     # ─── Retrieval ──────────────────────────────────────
     retrieval_top_k: int = 3        # final documents returned to LLM
-    hybrid_top_n: int = 15          # candidates from hybrid retrieval before reranking
+    hybrid_top_n: int = 10          # candidates from hybrid retrieval before reranking
 
     # ─── Re-ranker ──────────────────────────────────────
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
     reranker_top_k: int = 5         # documents after reranking
     reranker_score_threshold: float = 0.01  # floor threshold (dynamic median*0.3 also applied)
-    reranker_max_length: int = 1024  # model fine-tuning length (not default 512)
+    reranker_max_length: int = 512  # model fine-tuning length (faster inference)
 
     # ─── Paths ──────────────────────────────────────────
     chroma_persist_dir: str = "./data/chroma_db"
@@ -43,6 +43,12 @@ class Settings(BaseSettings):
     # ─── Case Database ──────────────────────────────────
     case_max_references: int = 3         # max case judgments shown per query
     case_sample_size: int = 30_000       # target case count for import
+
+    # ─── Case Semantic Matching (P0.1) ────────────────────
+    case_semantic_enabled: bool = True    # enable semantic case fact search
+    case_semantic_top_k: int = 5          # semantic matches per query
+    case_facts_collection: str = "case_facts"  # Chroma collection name
+    case_facts_truncate_chars: int = 768  # max chars per fact for embedding
 
     # ─── Knowledge Base ─────────────────────────────────
     kb_auto_refresh: bool = True              # 启用定时刷新
@@ -56,7 +62,7 @@ class Settings(BaseSettings):
         "社会法", "诉讼与非诉讼程序法", "环境资源法", "军事法", "其他",
     ]
     # 领域分类器方法: "keyword" | "llm" | "hybrid"
-    domain_classifier_method: str = "hybrid"
+    domain_classifier_method: str = "keyword"
 
     # 法律类别关键词映射（文件名/法律名关键词 → 类别）
     # 匹配规则：按关键词在文件名+法律名中的累计长度得分，最高分胜出
@@ -180,7 +186,7 @@ class Settings(BaseSettings):
 
     # ─── Pipeline Routing ───────────────────────────────
     router_method: str = "hybrid"       # "keyword" | "llm" | "hybrid"
-    max_agent_iterations: int = 3       # max retrieval loops for complex questions
+    max_agent_iterations: int = 2       # max retrieval loops for complex questions
     self_reflect_on_simple: bool = False  # enable self-reflect on simple path
 
     # ─── Risk Filter ────────────────────────────────────

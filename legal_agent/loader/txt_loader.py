@@ -49,6 +49,33 @@ def _parse_article_no(raw: str) -> str:
     return raw.strip()
 
 
+def _detect_law_type(filename: str, law_name: str = "") -> str:
+    """Detect whether a document is a law (法律) or judicial interpretation (司法解释).
+
+    Heuristics based on filename and law name keywords:
+    - Judicial interpretation authorities: 最高人民法院, 最高人民检察院
+    - Interpretation markers: 解释, 关于办理...适用法律, 若干问题的规定
+    - Otherwise defaults to "法律"
+
+    Args:
+        filename: The source filename (e.g. "关于办理盗窃刑事案件...的解释.txt").
+        law_name: The parsed law name from the document header.
+
+    Returns:
+        "法律" or "司法解释".
+    """
+    search_text = f"{filename} {law_name}"
+    interpretation_keywords = [
+        "最高人民法院", "最高人民检察院", "司法解释",
+        "关于办理", "若干问题的解释", "适用法律若干问题的",
+        "若干问题的规定", "适用法律若干问题",
+    ]
+    for kw in interpretation_keywords:
+        if kw in search_text:
+            return "司法解释"
+    return "法律"
+
+
 # Priority overrides for laws that match multiple categories.
 # When a law name contains one of these keys, the override takes
 # precedence over the cumulative keyword-length scoring.
@@ -134,6 +161,7 @@ def load_txt(path: str | Path) -> list[Document]:
         law_name = path.stem
 
     law_category = _classify_law_category(law_name, path.name)
+    law_type = _detect_law_type(path.name, law_name)
 
     documents: list[Document] = []
     skipped = 0
@@ -166,8 +194,8 @@ def load_txt(path: str | Path) -> list[Document]:
             # Fallback: remove law name + article header prefix
             prefix_end = art_m.end()
             after_article = line[prefix_end:]
-            # Strip leading "规定" / "，" / "："
-            after_article = re.sub(r"^(规定[，、：]?|，|：)\s*", "", after_article)
+            # Strip leading "规定" / "，" / "：" / fullwidth space
+            after_article = re.sub(r"^(规定[，、：\s]*|[，、：　\s]+)\s*", "", after_article)
             if after_article and len(after_article) > 10:
                 content = after_article
 
@@ -186,13 +214,14 @@ def load_txt(path: str | Path) -> list[Document]:
             "chapter": line_law_name,   # treat law name as "chapter" for display compat
             "section": "",
             "crime_name": "",           # only populated for criminal law by splitter
+            "law_type": law_type,        # P0.2: "法律" or "司法解释"
         }
 
         documents.append(Document(page_content=content, metadata=meta))
 
     logger.info(
-        "TXT loader: %s → %d articles (%d skipped), category=%s",
-        path.name, len(documents), skipped, law_category,
+        "TXT loader: %s → %d articles (%d skipped), category=%s, type=%s",
+        path.name, len(documents), skipped, law_category, law_type,
     )
     return documents
 

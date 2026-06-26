@@ -1,32 +1,48 @@
 {
   "permissions": {
     "allow": [
-      "Bash(/d/anaconda/envs/py310env/python -c ' *)",
-      "Bash(/d/anaconda/envs/py310env/python test_full_pipeline.py)",
-      "Bash(rm test_full_pipeline.py)",
       "Bash(git reset *)",
-      "Bash(git commit -m 'fix\\(agent\\): fix LangGraph state merge and Chroma similarity search *)",
-      "Bash(/d/anaconda/envs/py310env/python h:/law_agent/test_run.py)",
-      "Bash(/d/anaconda/envs/py310env/python -m pip install streamlit)",
-      "Bash(rm -f test_run.py test_full_pipeline.py)",
       "Bash(git rm *)",
-      "Bash(git commit -m 'feat\\(ui\\): add Streamlit web UI and PowerShell launcher *)",
-      "Bash(/d/anaconda/envs/py310env/python -m streamlit run h:/law_agent/app.py --server.port 8501 --server.headless true)",
+      "Bash(git add *)",
+      "Bash(git config *)",
+      "Bash(git checkout *)",
+      "Bash(git merge *)",
       "Bash(curl -s http://localhost:8501/_stcore/health)",
       "Bash(curl -s -o /dev/null -w \"%{http_code}\" http://localhost:8501)",
-      "Bash(D:/anaconda/envs/new01/python -m pip install streamlit)",
-      "Bash(D:/anaconda/envs/new01/python -m pip list)",
-      "Bash(D:/anaconda/envs/new01/python -m pip install chromadb langchain-deepseek sentence-transformers pdfminer.six jieba rank-bm25 python-dotenv)",
-      "Bash(D:/anaconda/envs/py310env/python.exe -c ' *)",
-      "Bash(D:/anaconda/envs/new01/python.exe -c \"import streamlit; print\\('ok', streamlit.__version__\\)\")",
-      "Bash(taskkill /F /PID 1607)",
-      "Bash(nohup D:/anaconda/envs/new01/Scripts/streamlit.exe run app.py --server.headless=true --server.port=8501)",
-      "Bash(echo \"PID: $!\")",
       "Bash(curl -s -o /dev/null -w \"HTTP %{http_code}\" http://localhost:8501)",
+      "Bash(curl -s -o /dev/null -w \"HTTP: %{http_code}\" http://localhost:8501)",
+      "Bash(curl -s -H *)",
+      "Bash(curl -s http://localhost:8501/_stcore/host-config)",
+      "Bash(taskkill /F /PID *)",
+      "Bash(taskkill //F //IM streamlit.exe*)",
+      "Bash(taskkill //f //im streamlit.exe*)",
+      "Bash(taskkill //f //im redis-server.exe*)",
+      "Bash(powershell -Command *)",
+      "Bash(netstat -ano*)",
+      "Bash(nohup *)",
+      "Bash(echo *)",
+      "Bash(mkdir -p h:/law_agent/*)",
+      "Bash(cat /tmp/streamlit.log *)",
       "WebSearch",
-      "Bash(D:/anaconda/envs/new01/python.exe scripts/ingest.py)",
-      "Bash(powershell -Command \"Get-Process streamlit -ErrorAction SilentlyContinue | Stop-Process -Force\")",
-      "Bash(D:/anaconda/envs/new01/python.exe -c ' *)"
-    ]
+      "Bash(D:/anaconda/envs/base_python/python.exe -c ' *)",
+      "Bash(D:/anaconda/envs/base_python/python.exe -c *)",
+      "Bash(D:/anaconda/envs/base_python/python.exe *)",
+      "Bash(D:/anaconda/envs/base_python/Scripts/pip.exe *)",
+      "Bash(D:/anaconda/envs/base_python/Scripts/streamlit.exe run *)"
+    ],
+    "hooks": {
+      "PostToolUse": [
+        {
+          "matcher": "Write|Edit",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "D:/anaconda/envs/base_python/python.exe -m py_compile \"$CLAUDE_FILE_PATH\" 2>&1 || true",
+              "timeout": 30000
+            }
+          ]
+        }
+      ]
+    }
   }
 }
