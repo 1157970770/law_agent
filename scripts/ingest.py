@@ -131,7 +131,16 @@ def ingest_full(
     # ── Collect all law files ──────────────────────────
     pdf_files = sorted(src_dir.glob("*.pdf"))
     txt_files = sorted(src_dir.glob("*.txt"))
-    logger.info("Found %d PDF + %d TXT files", len(pdf_files), len(txt_files))
+
+    # Also scan judicial interpretations directory (P0.2)
+    interpretation_dir = src_dir.parent / "Chinese-Judicial-Interpretations"
+    if interpretation_dir.exists():
+        interpretation_txt = sorted(interpretation_dir.glob("*.txt"))
+        txt_files.extend(interpretation_txt)
+        logger.info("Found %d PDF + %d TXT + %d interpretation files",
+                     len(pdf_files), len(txt_files) - len(interpretation_txt), len(interpretation_txt))
+    else:
+        logger.info("Found %d PDF + %d TXT files (no interpretations dir)", len(pdf_files), len(txt_files))
 
     # ── Load and split all documents ────────────────────
     all_docs: list = []
@@ -192,6 +201,7 @@ def ingest_full(
         all_docs.extend(docs)
         law_name = docs[0].metadata.get("law_name", txt_path.stem)
         law_category = docs[0].metadata.get("law_category", "其他")
+        law_type_val = docs[0].metadata.get("law_type", "法律")
         rel_path = str(txt_path.relative_to(src_dir.parent))
         coll_name = _collection_name(law_name)
         manifest_files[rel_path] = {
@@ -200,10 +210,11 @@ def ingest_full(
             "law_category": law_category,
             "collection_name": coll_name,
             "article_count": len(docs),
+            "law_type": law_type_val,
             "ingested_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
-        logger.info("  TXT %s: %d articles → collection '%s'",
-                     txt_path.name, len(docs), coll_name)
+        logger.info("  TXT %s: %d articles → collection '%s' (%s)",
+                     txt_path.name, len(docs), coll_name, law_type_val)
 
     if not all_docs:
         logger.error("No documents loaded — check source files and category filter")
@@ -350,6 +361,7 @@ def ingest_incremental(
 
             law_name = docs[0].metadata.get("law_name", full_path.stem)
             law_category = docs[0].metadata.get("law_category", "其他")
+            law_type_val = docs[0].metadata.get("law_type", "法律")
             coll_name = _collection_name(law_name)
             md5 = compute_md5(full_path)
 
@@ -363,10 +375,11 @@ def ingest_incremental(
                 law_category=law_category,
                 collection_name=coll_name,
                 article_count=len(docs),
+                law_type=law_type_val,
             )
             processed += 1
-            logger.info("  %s: %d articles → '%s'",
-                         full_path.name, len(docs), coll_name)
+            logger.info("  %s: %d articles → '%s' (%s)",
+                         full_path.name, len(docs), coll_name, law_type_val)
 
         except Exception:
             logger.exception("  Failed to process: %s", full_path.name)

@@ -100,13 +100,21 @@ def detect_changes(
     # Scan disk for source files
     disk_files: dict[str, str] = {}  # rel_path → md5
     patterns = ["*.pdf", "*.txt"]
-    for pat in patterns:
-        for fp in source_dir.glob(pat):
-            rel = str(fp.relative_to(source_dir.parent))
-            try:
-                disk_files[rel] = compute_md5(fp)
-            except OSError:
-                logger.warning("Cannot read %s, skipping", rel)
+    scan_dirs = [source_dir]
+
+    # Also scan judicial interpretations directory (P0.2)
+    interpretation_dir = source_dir.parent / "Chinese-Judicial-Interpretations"
+    if interpretation_dir.exists():
+        scan_dirs.append(interpretation_dir)
+
+    for scan_dir in scan_dirs:
+        for pat in patterns:
+            for fp in scan_dir.glob(pat):
+                rel = str(fp.relative_to(source_dir.parent))
+                try:
+                    disk_files[rel] = compute_md5(fp)
+                except OSError:
+                    logger.warning("Cannot read %s, skipping", rel)
 
     # Category filter: if specified, only consider matching files
     if categories:
@@ -150,6 +158,7 @@ def mark_ingested(
     law_category: str,
     collection_name: str,
     article_count: int,
+    law_type: str = "法律",
 ) -> None:
     """Record a file as ingested in the manifest."""
     manifest["files"][file_rel_path] = {
@@ -158,6 +167,7 @@ def mark_ingested(
         "law_category": law_category,
         "collection_name": collection_name,
         "article_count": article_count,
+        "law_type": law_type,
         "ingested_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
 

@@ -33,7 +33,7 @@ def get_connection() -> sqlite3.Connection:
         if _conn:
             _conn.close()
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        _conn = sqlite3.connect(db_path)
+        _conn = sqlite3.connect(db_path, check_same_thread=False)
         _conn.row_factory = sqlite3.Row
         _conn.execute("PRAGMA journal_mode=WAL")
         _conn.execute("PRAGMA foreign_keys=ON")
@@ -77,8 +77,12 @@ def init_db() -> None:
 def search_by_articles(
     article_numbers: list[int],
     limit: int = 5,
+    accusation: str = "",
 ) -> list[dict[str, Any]]:
     """Find cases matching any of the given article numbers.
+
+    Uses precise JSON-array element matching (not LIKE '%N%' substring)
+    to avoid false matches: searching for article 20 will NOT match [201].
 
     Results are ordered by:
       1. Number of matched articles (desc)
@@ -88,27 +92,45 @@ def search_by_articles(
     Args:
         article_numbers: List of criminal law article numbers, e.g. [264, 23].
         limit: Max cases to return.
+        accusation: Optional accusation keyword for fallback search.
 
     Returns:
         List of case dicts with id, fact, accusation, relevant_articles,
         imprisonment_months, death_penalty, life_imprisonment, fine_amount,
         criminals.
     """
-    if not article_numbers:
+    if not article_numbers and not accusation:
         return []
 
     conn = get_connection()
 
-    # Build LIKE clauses for JSON array matching
+    # Build precise JSON array element matching
     # relevant_articles is stored as JSON like "[264, 23]"
-    like_clauses = []
+    # Match patterns: [N,...  or  ,N,...  or  ,N]  to avoid
+    # substring false matches (e.g. searching for 20 matching [201])
+    clauses: list[str] = []
     params: list[Any] = []
-    for num in article_numbers:
-        # Match the number inside a JSON array: [..., 264, ...] or [264]
-        like_clauses.append("relevant_articles LIKE ?")
-        params.append(f"%{num}%")
 
-    where = " OR ".join(like_clauses)
+    for num in article_numbers:
+        s = str(num)
+        # Match [N,...  (first element)
+        #       ,N,...  (middle element)
+        #       ,N]     (last element)
+        or_parts = [
+            f"relevant_articles LIKE ?",   # [N,...
+            f"relevant_articles LIKE ?",   # ...,N,...
+            f"relevant_articles LIKE ?",   # ...,N]
+        ]
+        clauses.append("(" + " OR ".join(or_parts) + ")")
+        params.extend([f"%[{s},%", f"%,{s},%", f"%,{s}]%"])
+
+    where = " OR ".join(clauses)
+
+    # Optional accusation keyword filter
+    if accusation:
+        where += " AND accusation LIKE ?"
+        params.append(f"%{accusation}%")
+
     params.append(limit)
 
     query = f"""

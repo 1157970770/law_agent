@@ -6,7 +6,7 @@ $env:PYTHONUNBUFFERED = 1
 # 自动检测 Python 环境（优先使用当前激活的 conda env）
 $python = (Get-Command python -ErrorAction SilentlyContinue).Source
 if (-not $python) {
-    $python = "D:\anaconda\envs\new01\python.exe"
+    $python = "D:\anaconda\envs\base_python\python.exe"
 }
 Write-Host "Python: $python" -ForegroundColor DarkGray
 

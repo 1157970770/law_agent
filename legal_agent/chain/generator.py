@@ -6,6 +6,7 @@ from langchain_core.documents import Document
 
 from legal_agent.chain.prompts import (
     ANSWER_PROMPT,
+    SHORT_ANSWER_PROMPT,
     REFLECT_PROMPT,
     ASSESS_SYSTEM,
     SUGGESTIONS_DELIMITER,
@@ -30,6 +31,7 @@ class AnswerGenerator:
         documents: list[Document],
         chat_history: list[dict] | None = None,
         case_context: str = "",
+        is_simple: bool = False,
     ) -> dict:
         """Generate a legal answer based on retrieved documents.
 
@@ -73,7 +75,8 @@ class AnswerGenerator:
 
         question_with_context = history_text + question if history_text else question
 
-        prompt_text = ANSWER_PROMPT.format(
+        prompt_template = SHORT_ANSWER_PROMPT if is_simple else ANSWER_PROMPT
+        prompt_text = prompt_template.format(
             context=context,
             question=question_with_context,
         )
@@ -110,6 +113,7 @@ class AnswerGenerator:
         documents: list[Document],
         chat_history: list[dict] | None = None,
         case_context: str = "",
+        is_simple: bool = False,
     ):
         """Stream answer tokens, capture suggestions inline.
 
@@ -154,7 +158,8 @@ class AnswerGenerator:
 
         question_with_context = history_text + question if history_text else question
 
-        prompt_text = ANSWER_PROMPT.format(
+        prompt_template = SHORT_ANSWER_PROMPT if is_simple else ANSWER_PROMPT
+        prompt_text = prompt_template.format(
             context=context,
             question=question_with_context,
         )

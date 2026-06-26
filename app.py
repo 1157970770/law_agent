@@ -2,13 +2,16 @@
 
 Usage:
     streamlit run app.py
-    D:/anaconda/envs/new01/Scripts/streamlit.exe run app.py
+    D:/anaconda/envs/base_python/Scripts/streamlit.exe run app.py
 """
 
 import sys, os, time, uuid, re
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ["HF_HOME"] = "D:/huggingface_cache"
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"  # fix PyTorch OpenMP crash (must override, not setdefault)
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
 
 import streamlit as st
 import warnings
@@ -260,27 +263,57 @@ def switch_chat(tid: str):
 def load_heavy_models():
     """One-time init for heavy models (cached across runs).
 
-    Caches embedding model, Chroma store, and BM25 index — these are
-    large, expensive to reload, and don't have stale network clients.
-    Returns (store, bm25).
+    Shows a progress bar during cold start. On cache hit, returns instantly.
+    Returns (store, bm25, reranker_model) — reranker_model is pre-loaded
+    so it survives init_tools() replacement.
+
+    The status widget is rendered inside an st.empty() placeholder and
+    cleared after loading so it does not persist in the UI.
     """
-    with st.spinner("Embedding..."):
-        embeddings = create_embeddings(mode=settings.embedding_mode)
+    _status_placeholder = st.empty()
+    with _status_placeholder.container():
+        with st.status("🔧 正在启动系统组件...", expanded=True) as status:
+            prog = st.progress(0, text="初始化...")
 
-    with st.spinner("VectorStore..."):
-        manager = VectorStoreManager(embeddings, str(resolve_path(settings.chroma_persist_dir)))
-        # Prefer law_all (new unified collection), fall back to criminal_law (legacy)
-        collection_all = getattr(settings, "kb_collection_all", "law_all")
-        if manager.exists(collection_all):
-            store = manager.load(collection_all)
-        else:
-            store = manager.load()  # defaults to "criminal_law"
+            # Step 1: Embedding model (~400MB, 5-15s)
+            status.update(label="⏳ 加载嵌入模型...")
+            prog.progress(10, text="加载嵌入模型 (1/4)")
+            embeddings = create_embeddings(mode=settings.embedding_mode)
 
-    with st.spinner("BM25..."):
-        pkl_file = str(resolve_path("data/bm25_index.pkl"))
-        bm25 = BM25Index.load(pkl_file)
+            # Step 2: Chroma vector store
+            status.update(label="⏳ 加载向量库...")
+            prog.progress(35, text="加载向量库 (2/4)")
+            manager = VectorStoreManager(embeddings, str(resolve_path(settings.chroma_persist_dir)))
+            collection_all = getattr(settings, "kb_collection_all", "law_all")
+            store = manager.load(collection_all) if manager.exists(collection_all) else manager.load()
 
-    return store, bm25
+            # Step 3: BM25 index
+            status.update(label="⏳ 加载 BM25 索引...")
+            prog.progress(60, text="加载 BM25 索引 (3/4)")
+            bm25 = BM25Index.load(str(resolve_path("data/bm25_index.pkl")))
+
+            # Step 4: CrossEncoder reranker (~1GB, 5-10s)
+            status.update(label="⏳ 加载重排序模型...")
+            prog.progress(80, text="加载重排序模型 (4/4)")
+            reranker_model = _load_reranker_model()
+
+            status.update(label="✅ 系统就绪", state="complete")
+            prog.progress(100, text="启动完成，可以开始提问")
+
+    _status_placeholder.empty()  # Clear the loading widget
+    return store, bm25, reranker_model
+
+
+@st.cache_resource(show_spinner=False)
+def _load_reranker_model():
+    """Load CrossEncoder model once, survive init_tools() replacement."""
+    from sentence_transformers import CrossEncoder
+    import os
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    return CrossEncoder(
+        settings.reranker_model,
+        max_length=settings.reranker_max_length,
+    )
 
 
 def create_llm():
@@ -297,23 +330,28 @@ def create_llm():
     )
 
 
-def build_graphs(llm, store, bm25):
+def build_graphs(llm, store, bm25, reranker_model=None):
     """Build LangGraph instances (NOT cached — reuses cached models).
 
     Must be called fresh each time because it receives the perishable `llm`.
     """
     from legal_agent.agent.tools import init_tools
     from legal_agent.agent.graph import build_pipeline_graph, build_agent_graph, build_retrieval_graph
-    init_tools(llm, store, bm25)
+    init_tools(llm, store, bm25, reranker_model)
     pipeline_graph = build_pipeline_graph()
     graph, memory = build_agent_graph()
     retrieval_graph = build_retrieval_graph()
     return pipeline_graph, graph, memory, retrieval_graph
 
 
-store, bm25 = load_heavy_models()
+# Show early feedback before heavy model loading begins
+_loading_placeholder = st.empty()
+_loading_placeholder.info("⚖️ 正在启动法律智能问答系统，首次加载约需 15-30 秒...")
+
+store, bm25, reranker_model = load_heavy_models()
+_loading_placeholder.empty()  # Clear loading placeholder once models are ready
 llm = create_llm()
-pipeline_graph, graph, memory, retrieval_graph = build_graphs(llm, store, bm25)
+pipeline_graph, graph, memory, retrieval_graph = build_graphs(llm, store, bm25, reranker_model)
 
 # ── KB Refresh Scheduler ──
 if "kb_scheduler" not in st.session_state:
@@ -339,7 +377,7 @@ def generate_suggestions(question: str = "") -> list[str]:
     """Get suggestions: inline (from streaming) or keyword fallback."""
     # Try inline suggestions first (populated by generate_stream)
     try:
-        inline = _answer_generator.suggestions
+        inline = agent_tools._answer_generator.suggestions
         if inline:
             return inline
     except Exception:
@@ -501,6 +539,93 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
+import legal_agent.agent.tools as agent_tools  # module ref — avoids from-import staleness
+
+
+def _set_case_id(case_id: int) -> None:
+    """Navigate to case detail page in one click.
+
+    Called from button on_click callbacks. st.switch_page() inside a
+    callback is the recommended Streamlit pattern for programmatic navigation.
+    The session_state assignment ensures case_detail.py can read the target.
+    """
+    st.session_state.selected_case_id = case_id
+    st.switch_page("pages/case_detail.py")
+
+
+def render_case_stats_ui(case_stats: dict | None) -> None:
+    """Render sentencing statistics as an expander with metric columns.
+
+    Args:
+        case_stats: Stats dict from compute_case_stats(), or None.
+    """
+    if not case_stats or not case_stats.get("total"):
+        return
+    with st.expander(f"📊 量刑统计 · 基于 {case_stats['total']} 个类案", expanded=False):
+        col1, col2, col3, col4 = st.columns(4)
+        with col1:
+            st.metric("有期徒刑均值", f"{case_stats['mean_years']}年")
+        with col2:
+            st.metric("中位数", f"{case_stats['median_years']}年")
+        with col3:
+            st.metric("最低", f"{case_stats['min_years']}年")
+        with col4:
+            st.metric("最高", f"{case_stats['max_years']}年")
+
+        col1, col2, col3, col4 = st.columns(4)
+        with col1:
+            st.metric("实刑率", f"{case_stats['incarceration_rate']:.0%}")
+        with col2:
+            median_fine = case_stats.get("median_fine", 0)
+            st.metric("罚金中位数", f"{median_fine:.0f}元" if median_fine else "无")
+        with col3:
+            st.metric("死刑率", f"{case_stats['death_penalty_rate']:.1%}")
+        with col4:
+            st.metric("无期徒刑率", f"{case_stats['life_imprisonment_rate']:.1%}")
+
+        hint = case_stats.get("distribution_hint", "")
+        if hint:
+            st.caption(f"📈 {hint}")
+
+
+# ═══════════════════════════════════════════════════════════════
+# Welcome screen (shown when no messages exist)
+# ═══════════════════════════════════════════════════════════════
+
+if not st.session_state.messages and not search_query:
+    st.markdown("""
+    <div style="background: var(--slate); border: 1px solid var(--bdr); border-radius: 12px;
+                padding: 1.8rem 2rem; margin: 1rem 0 2rem 0;
+                border-left: 3px solid var(--verm);">
+        <h3 style="color: var(--paper); margin: 0 0 0.6rem 0; font-size: 1.15rem;">
+            ⚖️ 欢迎使用中国法律智能问答
+        </h3>
+        <p style="color: var(--aged); margin: 0; line-height: 1.7; font-size: 0.92rem;">
+            基于 <strong style="color: var(--paper);">178 部中国法律</strong> 和 <strong style="color: var(--paper);">真实判例数据库</strong>，
+            提供结构化的法律分析与条文检索。支持刑法、民法、行政法、商法等全领域法律问题。
+        </p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    st.caption("💡 试试这些问题：")
+
+    welcome_examples = [
+        "盗窃罪一般判几年",
+        "正当防卫的构成要件是什么",
+        "盗窃罪和抢劫罪有什么区别",
+        "合同违约怎么赔偿",
+        "工伤认定需要什么条件",
+        "刑事拘留最长多久",
+    ]
+    selected = st.pills(
+        "welcome_examples", options=welcome_examples,
+        label_visibility="collapsed", key="welcome_pills",
+    )
+    if selected:
+        st.session_state.pending_question = selected
+
+    st.markdown("""<div style="margin-top: 2.5rem;"></div>""", unsafe_allow_html=True)
+
 # ═══════════════════════════════════════════════════════════════
 # Chat History Rendering
 # ═══════════════════════════════════════════════════════════════
@@ -560,54 +685,65 @@ for i, msg in enumerate(st.session_state.messages):
                         crime = s.get("crime_name", "")
                         law_name = s.get("source", "")
                         law_cat = s.get("law_category", "")
-                        label = f"**《{law_name}》**"
+                        law_type = s.get("law_type", "法律")
+                        badge = "📜 " if law_type == "司法解释" else ""
+                        label = f"**{badge}《{law_name}》**"
                         if art:
                             label += f" {art}"
                         if crime:
                             label += f" · {crime}"
                         if law_cat:
                             label += f"  [{law_cat}]"
+                        if law_type == "司法解释":
+                            label += " · 司法解释"
                         st.caption(f"{label} · 相关性 {score:.2f}")
                         st.caption(s.get("snippet", "")[:200])
                         st.divider()
 
-            # ── Related case judgments ──
+            # ── Related case judgments (collapsed by default) ──
             related_cases = msg.get("related_cases", [])
             if related_cases:
-                st.divider()
-                st.caption(f"📋 相关真实判例 · {len(related_cases)} 条")
-                case_cols = st.columns(min(len(related_cases), 2))
-                for j, case in enumerate(related_cases):
-                    with case_cols[j % 2]:
-                        charge = case.get("accusation", "未知")
-                        fact = case.get("fact_preview", "")[:120]
-                        term = case.get("term", "")
-                        fine = case.get("fine", 0)
-                        # Build verdict badge
-                        badges = []
-                        if case.get("death"):
-                            badges.append("死刑")
-                        elif case.get("life"):
-                            badges.append("无期")
-                        elif term:
-                            badges.append(term)
-                        if fine:
-                            badges.append(f"罚金{fine:.0f}元")
-                        verdict = " · ".join(badges) if badges else "详见详情"
+                with st.expander(f"📋 相关真实判例 · {len(related_cases)} 条", expanded=True):
+                    case_cols = st.columns(min(len(related_cases), 2))
+                    for j, case in enumerate(related_cases):
+                        with case_cols[j % 2]:
+                            charge = case.get("accusation", "未知")
+                            fact = case.get("fact_preview", "")[:120]
+                            term = case.get("term", "")
+                            fine = case.get("fine", 0)
+                            # Build verdict badge
+                            badges = []
+                            if case.get("death"):
+                                badges.append("死刑")
+                            elif case.get("life"):
+                                badges.append("无期")
+                            elif term:
+                                badges.append(term)
+                            if fine:
+                                badges.append(f"罚金{fine:.0f}元")
+                            verdict = " · ".join(badges) if badges else "详见详情"
 
-                        with st.container():
-                            st.markdown(
-                                f'<div style="background:#1c212a;border:1px solid #2a3240;'
-                                f'border-radius:8px;padding:0.8rem;margin-bottom:0.5rem;">'
-                                f'<span style="color:#c43a31;font-weight:600;">{charge}</span>'
-                                f'<span style="color:#8b8579;font-size:0.85rem;"> · {verdict}</span>'
-                                f'<p style="color:#e3d9c8;font-size:0.9rem;margin-top:0.4rem;">{fact}</p>'
-                                f'</div>',
-                                unsafe_allow_html=True,
-                            )
-                            if st.button("📄 查看详情", key=f"case_btn_{real_idx}_{j}"):
-                                st.session_state.selected_case_id = case["id"]
-                                st.switch_page("pages/case_detail.py")
+                            with st.container():
+                                st.markdown(
+                                    f'<div style="background:#1c212a;border:1px solid #2a3240;'
+                                    f'border-radius:8px;padding:0.8rem;margin-bottom:0.5rem;">'
+                                    f'<span style="color:#c43a31;font-weight:600;">{charge}</span>'
+                                    f'<span style="color:#8b8579;font-size:0.85rem;"> · {verdict}</span>'
+                                    f'<p style="color:#e3d9c8;font-size:0.9rem;margin-top:0.4rem;">{fact}</p>'
+                                    f'</div>',
+                                    unsafe_allow_html=True,
+                                )
+                                st.button(
+                                    "📄 查看详情",
+                                    key=f"case_btn_{real_idx}_{j}",
+                                    on_click=_set_case_id,
+                                    args=(case["id"],),
+                                )
+
+            # ── Sentencing statistics (after case cards) ──
+            case_stats = msg.get("case_stats")
+            if case_stats:
+                render_case_stats_ui(case_stats)
 
             # ── Suggested follow-up questions (last assistant message only) ──
             is_last = (real_idx == len(st.session_state.messages) - 1)
@@ -630,12 +766,15 @@ for i, msg in enumerate(st.session_state.messages):
                     if selected:
                         st.session_state.pending_question = selected
 
+# ── Handle pending case detail redirect ──────────────────
+# st.switch_page() must be called at the top level (outside any container)
+# because nested containers can swallow the RerunException it raises.
+if st.session_state.get("selected_case_id"):
+    st.switch_page("pages/case_detail.py")
+
 # ═══════════════════════════════════════════════════════════════
 # Chat Input & Streaming
 # ═══════════════════════════════════════════════════════════════
-
-from legal_agent.agent.tools import _answer_generator, _case_retriever
-
 
 def build_sources_from_docs(documents: list) -> list[dict]:
     """Build sources list from reranked documents."""
@@ -653,16 +792,22 @@ def build_sources_from_docs(documents: list) -> list[dict]:
                 "article_no": art,
                 "law_category": doc.metadata.get("law_category", ""),
                 "crime_name": doc.metadata.get("crime_name", ""),
+                "law_type": doc.metadata.get("law_type", "法律"),
                 "snippet": doc.page_content[:200],
                 "rerank_score": doc.metadata.get("rerank_score"),
             })
     return sources
 
 
+
+
 # Check for pending question from suggestion pills
 question = st.session_state.pop("pending_question", None)
-if not question:
-    question = st.chat_input("输入法律问题，支持追问...")
+# Always render the chat input widget — even when processing a pending
+# question from a suggestion pill, so the input never disappears.
+user_input = st.chat_input("输入法律问题，支持追问...")
+if user_input:
+    question = user_input  # direct user input takes priority over pending
 
 if question:
     # Add user message
@@ -676,6 +821,9 @@ if question:
     with st.chat_message("assistant", avatar=GAVEL_SVG):
         try:
             t0 = time.time()
+            related_cases: list[dict] = []
+            pipeline_state: dict = {}
+            case_stats = None
 
             # Build chat_history from previous messages (exclude current user msg)
             chat_history = get_chat_history_for_graph(st.session_state.messages[:-1])
@@ -684,6 +832,7 @@ if question:
             cache_key = question.strip()
             cache_entry = None
             cache_source = None  # "l0" | "l1" | None
+            is_cache_hit = False
             CACHE_TTL = 300  # 5 minutes
 
             # L0: in-memory session cache (~0ms)
@@ -707,6 +856,7 @@ if question:
 
             if cache_entry and (time.time() - cache_entry.get("ts", 0) < CACHE_TTL):
                 # Cache hit — replay saved result
+                is_cache_hit = True
                 full_answer = cache_entry["answer"]
                 sources = cache_entry["sources"]
                 suggestions = cache_entry.get("suggestions", [])
@@ -749,11 +899,35 @@ if question:
                     # Get docs for generation
                     docs = pipeline_state.get("accumulated_docs") or pipeline_state.get("reranked_docs", [])
 
+                    # ── Honesty guard: if retrieval exhausted without sufficient docs, warn user ──
+                    is_forced = pipeline_state.get("force_generated", False)
+                    assess_reason = pipeline_state.get("assess_reason", "")
+
+                    if is_forced:
+                        st.warning(
+                            "⚠️ 当前知识库信息不足以完整回答此问题。"
+                            "以下回答仅基于现有法条，建议咨询专业律师获取更全面的法律意见。"
+                        )
+                        if assess_reason:
+                            st.caption(f"评估详情：{assess_reason[:120]}")
+
                     # ── Step 2: Stream LLM answer (with case context) ──
                     case_context = pipeline_state.get("case_context", "")
-                    token_stream = _answer_generator.generate_stream(
-                        question, docs, chat_history=chat_history,
+
+                    # Inject honesty directive when retrieval was insufficient
+                    effective_question = question
+                    if is_forced:
+                        effective_question = (
+                            "⚠️ 重要提示：当前检索到的法律条文不足以完整回答以下问题。"
+                            "请基于现有上下文给出你能确认的部分，对于无法确认的内容，"
+                            "请明确标注「当前知识库中未找到直接依据」，不要推测或编造法条。\n\n"
+                            f"用户原问题：{question}"
+                        )
+
+                    token_stream = agent_tools._answer_generator.generate_stream(
+                        effective_question, docs, chat_history=chat_history,
                         case_context=case_context,
+                        is_simple=(route == "simple"),
                     )
                     full_answer = st.write_stream(token_stream)
 
@@ -831,26 +1005,65 @@ if question:
                             crime = s.get("crime_name", "")
                             law_name = s.get("source", "")
                             law_cat = s.get("law_category", "")
-                            label = f"《{law_name}》"
+                            law_type = s.get("law_type", "法律")
+                            badge = "📜 " if law_type == "司法解释" else ""
+                            label = f"{badge}《{law_name}》"
                             if art:
                                 label += f" {art}"
                             if crime:
                                 label += f" · {crime}"
                             if law_cat:
                                 label += f"  [{law_cat}]"
+                            if law_type == "司法解释":
+                                label += " · 司法解释"
                             st.metric(
                                 label,
                                 f"{s.get('rerank_score', 0):.2f}",
                             )
                             st.caption(s.get("snippet", "")[:200])
 
-            # ── Related Cases ──
-            related_cases_raw = pipeline_state.get("related_cases", [])
-            # Format case fields for UI rendering
-            related_cases = _case_retriever.format_for_ui(related_cases_raw) if related_cases_raw else []
+            # ── Related Cases (pipeline path only) ──
+            if not is_cache_hit:
+                related_cases_raw = pipeline_state.get("related_cases", [])
+                related_cases = agent_tools._case_retriever.format_for_ui(related_cases_raw) if related_cases_raw else []
+                if related_cases:
+                    with st.expander(f"📋 相关真实判例 · {len(related_cases)} 条", expanded=True):
+                        case_cols = st.columns(min(len(related_cases), 2))
+                        for j, case in enumerate(related_cases):
+                            with case_cols[j % 2]:
+                                charge = case.get("accusation", "未知")
+                                fact = case.get("fact_preview", "")[:120]
+                                term = case.get("term", "")
+                                fine = case.get("fine", 0)
+                                badges = []
+                                if case.get("death"): badges.append("死刑")
+                                elif case.get("life"): badges.append("无期")
+                                elif term: badges.append(term)
+                                if fine: badges.append(f"罚金{fine:.0f}元")
+                                verdict = " · ".join(badges) if badges else "详见详情"
+                                st.markdown(
+                                    f'<div style="background:#1c212a;border:1px solid #2a3240;'
+                                    f'border-radius:8px;padding:0.8rem;margin-bottom:0.5rem;">'
+                                    f'<span style="color:#c43a31;font-weight:600;">{charge}</span>'
+                                    f'<span style="color:#8b8579;font-size:0.85rem;"> · {verdict}</span>'
+                                    f'<p style="color:#e3d9c8;font-size:0.9rem;margin-top:0.4rem;">{fact}</p>'
+                                    f'</div>',
+                                    unsafe_allow_html=True,
+                                )
+                                st.button(
+                                    "📄 查看详情",
+                                    key=f"case_btn_{real_idx}_{j}",
+                                    on_click=_set_case_id,
+                                    args=(case["id"],),
+                                )
+
+                # ── Sentencing statistics (P0.3) ──
+                case_stats = pipeline_state.get("case_stats")
+                if case_stats:
+                    render_case_stats_ui(case_stats)
 
             # ── Suggested questions ──
-            if not cache_entry:
+            if not is_cache_hit:
                 # Fresh generation — get inline suggestions from streaming
                 suggestions = generate_suggestions(question)
                 # Store suggestions in L0 + L1 cache
@@ -859,7 +1072,7 @@ if question:
                 try:
                     from legal_agent.cache.redis_cache import cache
                     # Re-write to Redis with suggestions included
-                    if not pipeline_state.get("blocked"):
+                    if cache_entry or not pipeline_state.get("blocked"):
                         cache.set_full(question, full_answer, sources, suggestions)
                 except Exception:
                     pass
@@ -868,7 +1081,7 @@ if question:
                 selected = st.pills(
                     "建议追问",
                     options=suggestions,
-                    key=f"pills_new_{real_idx}",
+                    key=f"pills_{real_idx}",
                     label_visibility="collapsed",
                 )
                 if selected:
@@ -885,6 +1098,7 @@ if question:
                 "sources": sources,
                 "suggestions": suggestions,
                 "related_cases": related_cases,
+                "case_stats": pipeline_state.get("case_stats"),
             }
 
             fb_val = st.session_state.get(f"fb_{real_idx}")
@@ -894,10 +1108,6 @@ if question:
             st.session_state._msg_dirty = True
             st.session_state.messages.append(new_msg)
             _save_current()
-
-            # If a suggestion was clicked, rerun to process it
-            if st.session_state.get("pending_question"):
-                st.rerun()
 
         except Exception as e:
             st.error(f"查询失败：{e}")

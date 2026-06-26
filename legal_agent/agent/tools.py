@@ -22,8 +22,13 @@ _answer_generator = None
 _case_retriever = None
 
 
-def init_tools(llm, chroma_store, bm25_index) -> None:
-    """Initialize tool singletons with dependencies."""
+def init_tools(llm, chroma_store, bm25_index, reranker_model=None) -> None:
+    """Initialize tool singletons with dependencies.
+
+    LLM-dependent tools are always refreshed (QueryOptimizer, AnswerGenerator).
+    Heavy-model tools (Reranker, CaseRetriever) are created once and reused
+    across reruns to prevent expensive model reloads on every st.switch_page().
+    """
     global _llm, _query_optimizer, _hybrid_retriever, _reranker, _answer_generator, _case_retriever
 
     from legal_agent.retrieval.query_optimizer import QueryOptimizer
@@ -35,27 +40,54 @@ def init_tools(llm, chroma_store, bm25_index) -> None:
     _llm = llm
     _query_optimizer = QueryOptimizer(llm)
     _hybrid_retriever = HybridRetriever(chroma_store, bm25_index)
-    _reranker = CrossEncoderReranker(
-        model_name=settings.reranker_model,
-        score_threshold=settings.reranker_score_threshold,
-        max_length=getattr(settings, "reranker_max_length", 1024),
-    )
     _answer_generator = AnswerGenerator(llm)
 
-    # Case retriever (lazy-init — waits for DB to be ready)
-    from legal_agent.case_db.retriever import CaseRetriever
-    _case_retriever = CaseRetriever()
-    logger.info("Agent tools initialized (case DB: %d cases)", _case_retriever.case_count())
+    # ── Reranker: create once, reuse across reruns ──
+    if _reranker is None or reranker_model is not None:
+        _reranker = CrossEncoderReranker(
+            model_name=settings.reranker_model,
+            score_threshold=settings.reranker_score_threshold,
+            max_length=getattr(settings, "reranker_max_length", 1024),
+        )
+        # Inject pre-loaded model so _reranker.model doesn't need to load from disk
+        if reranker_model is not None:
+            _reranker._model = reranker_model
+        else:
+            # Pre-warm in background thread (CLI path — no pre-loaded model)
+            import threading
+            def _warmup():
+                try:
+                    _ = _reranker.model
+                    logger.info("CrossEncoder model pre-warmed")
+                except Exception as e:
+                    logger.warning("CrossEncoder pre-warm failed: %s", e)
+            threading.Thread(target=_warmup, daemon=True).start()
 
-    # Pre-warm CrossEncoder model in background thread.
-    import threading
-    def _warmup():
-        try:
-            _ = _reranker.model
-            logger.info("CrossEncoder model pre-warmed")
-        except Exception as e:
-            logger.warning("CrossEncoder pre-warm failed: %s", e)
-    threading.Thread(target=_warmup, daemon=True).start()
+    # ── CaseRetriever: create once, reuse across reruns ──
+    if _case_retriever is None:
+        from legal_agent.case_db.retriever import CaseRetriever
+        _case_retriever = CaseRetriever()
+        logger.info("CaseRetriever initialized (%d cases)", _case_retriever.case_count())
+
+        # ── Inject semantic case matcher (P0.1) ──
+        if getattr(settings, "case_semantic_enabled", True):
+            try:
+                from legal_agent.case_db.semantic_matcher import CaseSemanticMatcher
+                from legal_agent.embeddings.embedding_factory import create_embeddings
+                from legal_agent.config import settings as s, resolve_path
+
+                emb_factory = create_embeddings(mode=s.embedding_mode)
+                chroma_dir = str(resolve_path(s.chroma_persist_dir))
+                matcher = CaseSemanticMatcher(emb_factory, chroma_dir)
+                _case_retriever.set_semantic_matcher(matcher)
+                if matcher.index_exists():
+                    logger.info("Semantic case matcher injected (existing index)")
+                else:
+                    logger.info("Semantic case matcher injected (index not yet built)")
+            except Exception:
+                logger.warning("Semantic case matcher setup failed — continuing without it", exc_info=True)
+    else:
+        logger.debug("CaseRetriever reused (%d cases)", _case_retriever.case_count())
 
 
 # ─── Node functions (each receives state, returns state) ──
@@ -119,16 +151,29 @@ def retrieve_cases(state: dict) -> dict:
         return state
 
     try:
+        domains = state.get("domains", [])
+        query = state.get("query", "")
         cases = _case_retriever.retrieve_by_documents(
-            docs, top_k=getattr(settings, "case_max_references", 3)
+            docs,
+            top_k=getattr(settings, "case_max_references", 3),
+            categories=domains,
+            query=query,
         )
         state["related_cases"] = cases
         # Also build case context for the generator
         state["case_context"] = _case_retriever.format_for_context(cases)
+
+        # Compute aggregate sentencing statistics (P0.3)
+        if cases:
+            from legal_agent.case_db.stats import compute_case_stats
+            state["case_stats"] = compute_case_stats(cases)
+        else:
+            state["case_stats"] = None
     except Exception:
         logger.warning("Case retrieval failed — continuing without cases", exc_info=True)
         state["related_cases"] = []
         state["case_context"] = ""
+        state["case_stats"] = None
 
     return state
 
@@ -138,11 +183,21 @@ def assess_relevance(state: dict) -> dict:
     query = state["query"]
     docs = state.get("reranked_docs", [])
     attempt = state.get("attempt", 0) + 1
+    max_iter = getattr(settings, "max_agent_iterations", 3)
 
     sufficient, reason = _answer_generator.assess_relevance(query, docs)
     state["need_refine"] = not sufficient
     state["attempt"] = attempt
     state["assess_reason"] = reason
+
+    # Flag force_generated when we've exhausted iterations with insufficient docs
+    state["force_generated"] = (attempt >= max_iter and not sufficient)
+    if state["force_generated"]:
+        logger.warning(
+            "Agent loop exhausted (%d iter), docs insufficient. Reason: %s",
+            attempt, reason[:120],
+        )
+
     return state
 
 
@@ -189,6 +244,8 @@ _COMPLEX_PATTERNS = [
 def classify_question(state: dict) -> dict:
     """Route question as simple or complex.
 
+    Stage 0: Fast channel — short questions (<15 chars) without complex
+             keywords skip the LLM router entirely (~0ms).
     Stage 1: Keyword pre-filter (fast, ~0ms).
     Stage 2: LLM classifier (reuses decompose-style logic, ~1s).
 
@@ -197,6 +254,15 @@ def classify_question(state: dict) -> dict:
     """
     query = state["query"]
     route_method = "keyword"
+
+    # Stage 0: Fast channel for short, non-complex queries
+    if len(query) <= 15:
+        has_complex_keyword = any(re.search(p, query) for p in _COMPLEX_PATTERNS)
+        if not has_complex_keyword:
+            state["route"] = "simple"
+            state["route_method"] = "fast"
+            logger.debug("Router (fast): simple — %s", query[:60])
+            return state
 
     # Stage 1: keyword pre-filter
     for pattern in _COMPLEX_PATTERNS:
